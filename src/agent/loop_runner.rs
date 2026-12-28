@@ -813,7 +813,7 @@ impl AgentRunner {
         chat_id: &str,
     ) -> anyhow::Result<String> {
         use crate::agent::rotary_bridge::{
-            RotaryAgentBridge, RotaryBridgeConfig, Rx4TrajectoryRecorder,
+            apply_recorded_steps, RotaryAgentBridge, RotaryBridgeConfig, Rx4TrajectoryRecorder,
         };
 
         // rx4 takes the system prompt out of band, so collapse apollo's system
@@ -933,10 +933,10 @@ impl AgentRunner {
         };
 
         if self.agent_config.trajectory_enabled {
-            let (steps, iterations) = recorder.lock().unwrap().take_steps();
             let mut trajs = self.trajectories.write().await;
             if let Some(trajectory) = trajs.get_mut(chat_id) {
-                trajectory.absorb_recorded_steps(steps, iterations);
+                let mut recorder = recorder.lock().unwrap();
+                apply_recorded_steps(trajectory, &mut recorder);
             }
         }
 
@@ -960,7 +960,6 @@ impl AgentRunner {
             if let Some(t) = trajs.get_mut(&msg.chat_id) {
                 t.success = true;
                 t.record_response(text.to_string());
-                t.iterations = t.tool_calls; // Approximate iterations as tool calls
             }
         }
 

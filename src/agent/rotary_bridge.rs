@@ -183,6 +183,7 @@ pub struct Rx4TrajectoryRecorder {
     pending: Option<(String, String)>,
     steps: Vec<TrajectoryStep>,
     iterations: usize,
+    completed_tools: usize,
 }
 
 impl Rx4TrajectoryRecorder {
@@ -191,19 +192,24 @@ impl Rx4TrajectoryRecorder {
     }
 
     pub fn take_steps(&mut self) -> (Vec<TrajectoryStep>, usize) {
-        (std::mem::take(&mut self.steps), self.iterations)
+        self.completed_tools = 0;
+        (
+            std::mem::take(&mut self.steps),
+            std::mem::take(&mut self.iterations),
+        )
     }
 }
 
 pub fn record_rx4_event(recorder: &mut Rx4TrajectoryRecorder, event: &rx4::Event) {
     match event {
-        rx4::Event::TurnStart { turn } => {
-            recorder.iterations = *turn;
+        rx4::Event::TurnStart { .. } => {
+            recorder.iterations += 1;
         }
         rx4::Event::ToolExecutionStart(call) => {
             recorder.pending = Some((call.name.clone(), call.arguments.clone()));
         }
         rx4::Event::ToolExecutionEnd(result) => {
+            recorder.completed_tools += 1;
             let (action, action_args) = recorder
                 .pending
                 .take()
@@ -306,7 +312,7 @@ pub fn record_rx4_event(recorder: &mut Rx4TrajectoryRecorder, event: &rx4::Event
                 action_args: Some(process_id.clone()),
                 observation: Some(exit_code.map(|code| code.to_string()).unwrap_or_default()),
                 response: None,
-                success: !matches!(exit_code, Some(code) if *code != 0),
+                success: matches!(exit_code, Some(0)),
             });
         }
         rx4::Event::ProcessStdin { process_id, bytes } => {
@@ -603,6 +609,10 @@ fn parse_recovery_action_field(value: &serde_json::Value) -> Option<RecoveryActi
             return recovery_action_from_name(name, text);
         }
         if let Some(obj) = action.as_object() {
+            let tags = ["Prefill", "Nudge", "Retry", "Halt", "type"];
+            if tags.iter().filter(|tag| obj.contains_key(**tag)).count() != 1 {
+                return None;
+            }
             if let Some(prefill) = obj.get("Prefill").and_then(|v| v.as_str()) {
                 return Some(RecoveryAction::Prefill(prefill.to_string()));
             }
@@ -658,8 +668,10 @@ fn spill_locator(content: &str) -> Option<&str> {
 }
 
 pub fn apply_recorded_steps(trajectory: &mut Trajectory, recorder: &mut Rx4TrajectoryRecorder) {
+    let tool_calls = trajectory.tool_calls + recorder.completed_tools;
     let (steps, iterations) = recorder.take_steps();
     trajectory.absorb_recorded_steps(steps, iterations);
+    trajectory.tool_calls = tool_calls;
 }
 
 // ── Message translation ──────────────────────────────────────────────────
@@ -1574,7 +1586,8 @@ mod tests {
     #[test]
     fn rx4_events_become_trajectory_steps() {
         let mut recorder = Rx4TrajectoryRecorder::default();
-        recorder.on_event(&rx4::Event::TurnStart { turn: 2 });
+        recorder.on_event(&rx4::Event::TurnStart { turn: 0 });
+        recorder.on_event(&rx4::Event::TurnStart { turn: 1 });
         recorder.on_event(&rx4::Event::ToolExecutionStart(rx4::ToolCall {
             id: "c1".into(),
             name: "probe".into(),

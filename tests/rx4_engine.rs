@@ -17,9 +17,9 @@ use std::sync::{Arc, Mutex};
 use apollo::agent::hooks::PermissionHook;
 use apollo::agent::mode::NullChannel;
 use apollo::agent::rotary_bridge::{
-    record_recovery_action, record_rx4_event, record_rx4_event_value, record_spill_notice,
-    runtime_pty_worker, RotaryAgentBridge, RotaryBridgeConfig, Rx4TrajectoryRecorder,
-    ToolHookContext,
+    apply_recorded_steps, record_recovery_action, record_rx4_event, record_rx4_event_value,
+    record_spill_notice, runtime_pty_worker, RotaryAgentBridge, RotaryBridgeConfig,
+    Rx4TrajectoryRecorder, ToolHookContext,
 };
 use apollo::agent::AgentRunner;
 use apollo::channels::IncomingMessage;
@@ -307,10 +307,8 @@ async fn rx4_engine_records_tool_steps_on_the_trajectory() {
         .get_trajectory("rx4-traj")
         .await
         .expect("trajectory must be collected");
-    assert!(
-        traj.tool_calls >= 1,
-        "rx4 events were not subscribed into the trajectory: {traj:?}"
-    );
+    assert_eq!(traj.tool_calls, 1, "{traj:?}");
+    assert_eq!(traj.iterations, 2, "{traj:?}");
     assert!(
         traj.steps
             .iter()
@@ -318,6 +316,204 @@ async fn rx4_engine_records_tool_steps_on_the_trajectory() {
         "probe tool step missing: {:?}",
         traj.steps
     );
+}
+
+#[tokio::test]
+async fn rx4_text_only_rounds_accumulate_without_tool_calls() {
+    let h = harness().await;
+    h.provider.calls.store(1, Ordering::SeqCst);
+    for expected_rounds in 1..=2 {
+        h.runner
+            .handle_message(
+                &message("rx4-text-rounds", "hello"),
+                &NullChannel::new("test"),
+            )
+            .await
+            .unwrap();
+        let trajectory = h.runner.get_trajectory("rx4-text-rounds").await.unwrap();
+        assert_eq!(trajectory.tool_calls, 0);
+        assert_eq!(trajectory.iterations, expected_rounds);
+    }
+}
+
+#[test]
+fn rx4_diagnostics_do_not_count_as_tool_calls() {
+    let mut recorder = Rx4TrajectoryRecorder::default();
+    for event in [
+        rx4::Event::TurnStart { turn: 0 },
+        rx4::Event::Recovery {
+            action: rx4::RecoveryKind::Nudge,
+            reason: "continue".into(),
+        },
+        rx4::Event::ToolSpill {
+            status: rx4::SpillStatus::Spilled,
+            locator: "file://spill.txt".into(),
+            original_bytes: 42,
+        },
+        rx4::Event::ProcessStart {
+            process_id: "p1".into(),
+            program: "cat".into(),
+        },
+        rx4::Event::ProcessEnd {
+            process_id: "p1".into(),
+            exit_code: Some(0),
+        },
+        rx4::Event::GuardrailStop {
+            tool: "exec".into(),
+            reason: "blocked".into(),
+        },
+        rx4::Event::Error("failed".into()),
+    ] {
+        record_rx4_event(&mut recorder, &event);
+    }
+    for name in ["nudge", "process_end"] {
+        record_rx4_event(
+            &mut recorder,
+            &rx4::Event::ToolExecutionStart(rx4::ToolCall {
+                id: name.into(),
+                name: name.into(),
+                arguments: "{}".into(),
+            }),
+        );
+        record_rx4_event(
+            &mut recorder,
+            &rx4::Event::ToolExecutionEnd(rx4::ToolResult {
+                id: name.into(),
+                content: "done".into(),
+                is_error: name == "process_end",
+                error_kind: None,
+                spill: None,
+            }),
+        );
+    }
+    let mut trajectory = apollo::trajectory::Trajectory::new("test", "session", "model");
+    trajectory.record_tool_step(
+        None,
+        "prior".into(),
+        "private arguments".into(),
+        "private output".into(),
+        true,
+    );
+    apply_recorded_steps(&mut trajectory, &mut recorder);
+    assert_eq!(trajectory.steps.len(), 9);
+    assert_eq!(trajectory.tool_calls, 3);
+    assert_eq!(trajectory.iterations, 1);
+    apply_recorded_steps(&mut trajectory, &mut recorder);
+    assert_eq!(trajectory.steps.len(), 9);
+    assert_eq!(trajectory.tool_calls, 3);
+    assert_eq!(trajectory.iterations, 1);
+    record_rx4_event(&mut recorder, &rx4::Event::TurnStart { turn: 0 });
+    record_rx4_event(&mut recorder, &rx4::Event::Error("diagnostic".into()));
+    apply_recorded_steps(&mut trajectory, &mut recorder);
+    assert_eq!(trajectory.steps.len(), 10);
+    assert_eq!(trajectory.tool_calls, 3);
+    assert_eq!(trajectory.iterations, 2);
+    let restored: apollo::trajectory::Trajectory =
+        serde_json::from_str(&trajectory.to_json().unwrap()).unwrap();
+    assert_eq!(restored.tool_calls, 3);
+    assert_eq!(restored.iterations, 2);
+    assert_eq!(restored.steps.len(), 10);
+    for step in &restored.steps {
+        if let Some(args) = &step.action_args {
+            assert_eq!(args, "[REDACTED]");
+        }
+        assert_eq!(step.observation.as_deref(), Some("[REDACTED]"));
+    }
+}
+
+#[test]
+fn rx4_legacy_step_literals_and_serialization_are_unchanged() {
+    let step = apollo::trajectory::TrajectoryStep {
+        step: 1,
+        thought: None,
+        action: Some("probe".into()),
+        action_args: None,
+        observation: None,
+        response: None,
+        success: true,
+    };
+    let expected = serde_json::json!({
+        "step": 1,
+        "thought": null,
+        "action": "probe",
+        "action_args": null,
+        "observation": null,
+        "response": null,
+        "success": true,
+    });
+    assert_eq!(serde_json::to_value(&step).unwrap(), expected);
+    let restored = serde_json::from_value(expected).unwrap();
+    let mut trajectory = apollo::trajectory::Trajectory::new("legacy", "session", "model");
+    trajectory.add_step(restored);
+    assert_eq!(trajectory.tool_calls, 1);
+}
+
+#[test]
+fn rx4_public_take_steps_drains_tool_completion_counts() {
+    let mut recorder = Rx4TrajectoryRecorder::default();
+    record_rx4_event(&mut recorder, &rx4::Event::TurnStart { turn: 0 });
+    record_rx4_event(
+        &mut recorder,
+        &rx4::Event::ToolExecutionEnd(rx4::ToolResult {
+            id: "orphan".into(),
+            content: "done".into(),
+            is_error: false,
+            error_kind: None,
+            spill: None,
+        }),
+    );
+    let (steps, iterations) = recorder.take_steps();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(iterations, 1);
+    record_rx4_event(&mut recorder, &rx4::Event::Error("diagnostic".into()));
+    let mut trajectory = apollo::trajectory::Trajectory::new("test", "session", "model");
+    apply_recorded_steps(&mut trajectory, &mut recorder);
+    assert_eq!(trajectory.steps.len(), 1);
+    assert_eq!(trajectory.tool_calls, 0);
+    assert_eq!(trajectory.iterations, 0);
+}
+
+#[test]
+fn rx4_process_end_requires_a_zero_exit_code() {
+    for (exit_code, success) in [(Some(0), true), (Some(1), false), (None, false)] {
+        let mut recorder = Rx4TrajectoryRecorder::default();
+        record_rx4_event(
+            &mut recorder,
+            &rx4::Event::ProcessEnd {
+                process_id: "p1".into(),
+                exit_code,
+            },
+        );
+        let (steps, _) = recorder.take_steps();
+        assert_eq!(steps[0].success, success, "{exit_code:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rx4_killed_and_timed_out_producers_record_failure() {
+    for timeout in [false, true] {
+        let registry = Arc::new(rx4::tools::exec::ExecRegistry::new());
+        let process = registry.spawn("/bin/sleep", &["5".into()]).unwrap();
+        let output = if timeout {
+            registry
+                .wait_timeout(&process.process_id, Duration::ZERO)
+                .unwrap()
+        } else {
+            registry.kill(&process.process_id).unwrap()
+        };
+        assert_eq!(output.exit_code, None);
+        let mut recorder = Rx4TrajectoryRecorder::default();
+        record_rx4_event(
+            &mut recorder,
+            &rx4::Event::ProcessEnd {
+                process_id: output.process_id,
+                exit_code: output.exit_code,
+            },
+        );
+        let (steps, _) = recorder.take_steps();
+        assert!(!steps[0].success, "timeout={timeout}");
+    }
 }
 
 struct ExecThenTextProvider {
@@ -721,6 +917,10 @@ fn rx4_json_recovery_actions_reject_unsupported_values() {
             serde_json::json!({"action": "unknown"}),
             serde_json::json!({"action": {"type": "unknown"}}),
             serde_json::json!({"action": {"Unknown": "text"}}),
+            serde_json::json!({"action": {"type": "unknown", "Nudge": "continue"}}),
+            serde_json::json!({"action": {"type": "Nudge", "Nudge": "continue"}}),
+            serde_json::json!({"action": {"Prefill": "first", "Nudge": "second"}}),
+            serde_json::json!({"action": {"Nudge": "continue", "Halt": "stop"}}),
             serde_json::json!({"action": null}),
             serde_json::json!({"action": 42}),
             serde_json::json!({"recovery": "unknown"}),
