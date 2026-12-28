@@ -5,7 +5,6 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use uuid::Uuid;
 
 /// Locations and committed base of a single isolated run.
@@ -29,7 +28,7 @@ pub struct AutonomousCheckout {
 }
 
 async fn git(dir: &Path, args: &[&std::ffi::OsStr]) -> Result<Vec<u8>> {
-    let output = crate::tools::child_proc::scrub(&mut Command::new("git"))
+    let output = crate::tools::child_proc::isolated_git()
         .current_dir(dir)
         .args(args)
         .output()
@@ -286,7 +285,8 @@ impl AutonomousCheckout {
             bail!("file URL push remotes are not supported for isolated runs; use a local path");
         }
         let local_path;
-        let url = if !url.contains(':') {
+        // Git treats a colon as an scp separator only before the first slash.
+        let url = if !url.split('/').next().unwrap_or_default().contains(':') {
             local_path = tokio::fs::canonicalize(self.source_root.join(url))
                 .await
                 .context("cannot resolve local push remote")?;
@@ -522,9 +522,9 @@ mod tests {
     #[tokio::test]
     async fn binds_explicit_remote_not_source_clone_origin() {
         let (dir, root) = repo().await;
-        let remote = dir.path().join("remote.git");
+        let remote = dir.path().join("remote:fixture.git");
         run(dir.path(), &["init", "--bare", remote.to_str().unwrap()]).await;
-        run(&root, &["remote", "add", "origin", "../remote.git"]).await;
+        run(&root, &["remote", "add", "origin", "../remote:fixture.git"]).await;
         let checkout = prepare_autonomous_checkout(
             &root.join("nested/workspace"),
             dir.path(),
