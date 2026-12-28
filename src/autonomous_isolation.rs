@@ -29,7 +29,7 @@ pub struct AutonomousCheckout {
 }
 
 async fn git(dir: &Path, args: &[&std::ffi::OsStr]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
+    let output = crate::tools::child_proc::scrub(&mut Command::new("git"))
         .current_dir(dir)
         .args(args)
         .output()

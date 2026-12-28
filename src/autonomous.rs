@@ -354,7 +354,7 @@ struct GitBaseline {
 }
 
 async fn git(cwd: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
-    let output = tokio::process::Command::new("git")
+    let output = crate::tools::child_proc::scrub(&mut tokio::process::Command::new("git"))
         .args(args)
         .current_dir(cwd)
         .output()
@@ -377,7 +377,7 @@ async fn check_git_workspace(workspace: &Path) -> anyhow::Result<GitBaseline> {
         &["diff", "--cached", "--quiet"][..],
         &["diff", "--quiet", "--", "."][..],
     ] {
-        let output = tokio::process::Command::new("git")
+        let output = crate::tools::child_proc::scrub(&mut tokio::process::Command::new("git"))
             .args(args)
             .current_dir(workspace)
             .output()
