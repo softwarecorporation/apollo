@@ -521,7 +521,11 @@ pub fn record_rx4_event_value(recorder: &mut Rx4TrajectoryRecorder, value: &serd
             );
         }
         "StuckTool" | "StuckToolRecovery" => {
-            record_recovery_action(recorder, &parse_recovery_action_field(value), "stuck_tool");
+            if let Some(action) = parse_recovery_action_field(value) {
+                record_recovery_action(recorder, &action, "stuck_tool");
+            } else {
+                record_failure_notice(recorder, "unsupported recovery action");
+            }
         }
         "Recovery" => {
             let reason = json_text(value, &["reason", "text", "message"]);
@@ -531,20 +535,22 @@ pub fn record_rx4_event_value(recorder: &mut Rx4TrajectoryRecorder, value: &serd
                 .and_then(recovery_kind_from_name)
             {
                 record_recovery_kind(recorder, kind, &reason);
+            } else if let Some(action) = parse_recovery_action_field(value) {
+                record_recovery_action(recorder, &action, recovery_source(value));
             } else {
-                record_recovery_action(
-                    recorder,
-                    &parse_recovery_action_field(value),
-                    recovery_source(value),
-                );
+                record_failure_notice(recorder, "unsupported recovery action");
             }
         }
         "Spill" | "SpillNotice" | "ToolSpill" => {
-            if let Some(status) = value.get("status").and_then(|v| v.as_str()) {
-                let status = match status {
-                    "inline" => SpillStatus::Inline,
-                    "spill_failed" => SpillStatus::SpillFailed,
-                    _ => SpillStatus::Spilled,
+            if let Some(status) = value.get("status") {
+                let status = match status.as_str() {
+                    Some("inline") => SpillStatus::Inline,
+                    Some("spilled") => SpillStatus::Spilled,
+                    Some("spill_failed") => SpillStatus::SpillFailed,
+                    _ => {
+                        record_failure_notice(recorder, "unsupported spill status");
+                        return;
+                    }
                 };
                 let original_bytes = value
                     .get("original_bytes")
@@ -590,7 +596,7 @@ fn json_text(value: &serde_json::Value, keys: &[&str]) -> String {
         .to_string()
 }
 
-fn parse_recovery_action_field(value: &serde_json::Value) -> RecoveryAction {
+fn parse_recovery_action_field(value: &serde_json::Value) -> Option<RecoveryAction> {
     let text = json_text(value, &["text", "reason", "message"]);
     if let Some(action) = value.get("action") {
         if let Some(name) = action.as_str() {
@@ -598,40 +604,38 @@ fn parse_recovery_action_field(value: &serde_json::Value) -> RecoveryAction {
         }
         if let Some(obj) = action.as_object() {
             if let Some(prefill) = obj.get("Prefill").and_then(|v| v.as_str()) {
-                return RecoveryAction::Prefill(prefill.to_string());
+                return Some(RecoveryAction::Prefill(prefill.to_string()));
             }
             if let Some(nudge) = obj.get("Nudge").and_then(|v| v.as_str()) {
-                return RecoveryAction::Nudge(nudge.to_string());
+                return Some(RecoveryAction::Nudge(nudge.to_string()));
             }
             if obj.contains_key("Retry") {
-                return RecoveryAction::Retry;
+                return Some(RecoveryAction::Retry);
             }
             if let Some(halt) = obj.get("Halt").and_then(|v| v.as_str()) {
-                return RecoveryAction::Halt(halt.to_string());
+                return Some(RecoveryAction::Halt(halt.to_string()));
             }
             if let Some(ty) = obj.get("type").and_then(|v| v.as_str()) {
                 let inner = json_text(&serde_json::Value::Object(obj.clone()), &["text", "reason"]);
                 return recovery_action_from_name(ty, inner);
             }
         }
+        return None;
     }
-    recovery_action_from_name(
-        value
-            .get("recovery")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Nudge"),
-        text,
-    )
+    match value.get("recovery") {
+        Some(action) => recovery_action_from_name(action.as_str()?, text),
+        None => Some(RecoveryAction::Nudge(text)),
+    }
 }
 
-fn recovery_action_from_name(name: &str, text: String) -> RecoveryAction {
-    match name {
+fn recovery_action_from_name(name: &str, text: String) -> Option<RecoveryAction> {
+    Some(match name {
         "Prefill" | "prefill" => RecoveryAction::Prefill(text),
         "Nudge" | "nudge" => RecoveryAction::Nudge(text),
         "Retry" | "retry" => RecoveryAction::Retry,
         "Halt" | "halt" => RecoveryAction::Halt(text),
-        _ => RecoveryAction::Nudge(text),
-    }
+        _ => return None,
+    })
 }
 
 fn recovery_kind_from_name(name: &str) -> Option<RecoveryKind> {

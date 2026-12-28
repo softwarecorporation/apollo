@@ -647,6 +647,13 @@ fn rx4_spilled_tool_result_records_a_spill_step() {
         .find(|step| step.action.as_deref() == Some("spill"))
         .expect("spill step missing");
     assert_eq!(spill.observation.as_deref(), Some(spilled.locator.as_str()));
+    assert_eq!(
+        steps
+            .iter()
+            .filter(|step| step.action.as_deref() == Some("spill"))
+            .count(),
+        1,
+    );
 }
 
 #[test]
@@ -664,6 +671,125 @@ fn rx4_recovery_actions_are_recorded_on_the_trajectory() {
     assert_eq!(actions, ["prefill", "nudge", "stuck_tool", "stuck_tool"]);
     assert_eq!(steps[2].action_args.as_deref(), Some("nudge"));
     assert_eq!(steps[3].action_args.as_deref(), Some("retry"));
+}
+
+#[test]
+fn rx4_json_spill_statuses_reject_unsupported_values() {
+    for ty in ["Spill", "SpillNotice", "ToolSpill"] {
+        for (status, expected_args, success) in [
+            (serde_json::json!("inline"), Some("inline:42"), true),
+            (serde_json::json!("spilled"), Some("spilled:42"), true),
+            (
+                serde_json::json!("spill_failed"),
+                Some("spill_failed:42"),
+                false,
+            ),
+            (serde_json::json!("unknown"), None, false),
+            (serde_json::Value::Null, None, false),
+            (serde_json::json!(42), None, false),
+        ] {
+            let event = serde_json::json!({
+                "type": ty,
+                "status": status,
+                "locator": "file://spill.txt",
+                "original_bytes": 42,
+            });
+            let mut recorder = Rx4TrajectoryRecorder::default();
+            record_rx4_event_value(&mut recorder, &event);
+            let (steps, _) = recorder.take_steps();
+            assert_eq!(steps.len(), 1, "{event}");
+            let step = &steps[0];
+            assert_eq!(step.success, success, "{event}");
+            assert_eq!(step.action_args.as_deref(), expected_args, "{event}");
+            assert_eq!(
+                step.action.as_deref(),
+                Some(if expected_args.is_some() {
+                    "spill"
+                } else {
+                    "failure"
+                }),
+                "{event}",
+            );
+        }
+    }
+}
+
+#[test]
+fn rx4_json_recovery_actions_reject_unsupported_values() {
+    for ty in ["Recovery", "StuckTool", "StuckToolRecovery"] {
+        for fields in [
+            serde_json::json!({"action": "unknown"}),
+            serde_json::json!({"action": {"type": "unknown"}}),
+            serde_json::json!({"action": {"Unknown": "text"}}),
+            serde_json::json!({"action": null}),
+            serde_json::json!({"action": 42}),
+            serde_json::json!({"recovery": "unknown"}),
+            serde_json::json!({"recovery": null}),
+        ] {
+            let mut event = fields;
+            event["type"] = serde_json::json!(ty);
+            let mut recorder = Rx4TrajectoryRecorder::default();
+            record_rx4_event_value(&mut recorder, &event);
+            let (steps, _) = recorder.take_steps();
+            assert_eq!(steps.len(), 1, "{event}");
+            assert_eq!(steps[0].action.as_deref(), Some("failure"), "{event}");
+            assert!(!steps[0].success, "{event}");
+        }
+    }
+}
+
+#[test]
+fn rx4_json_recovery_actions_preserve_supported_forms_and_absent_default() {
+    for ty in ["Recovery", "StuckTool", "StuckToolRecovery"] {
+        for (fields, action, success) in [
+            (serde_json::json!({}), "nudge", true),
+            (serde_json::json!({"action": "Prefill"}), "prefill", true),
+            (serde_json::json!({"action": "nudge"}), "nudge", true),
+            (serde_json::json!({"action": "Retry"}), "retry", false),
+            (serde_json::json!({"action": "halt"}), "halt", false),
+            (
+                serde_json::json!({"action": {"Prefill": "continue"}}),
+                "prefill",
+                true,
+            ),
+            (
+                serde_json::json!({"action": {"Nudge": "continue"}}),
+                "nudge",
+                true,
+            ),
+            (
+                serde_json::json!({"action": {"Retry": null}}),
+                "retry",
+                false,
+            ),
+            (
+                serde_json::json!({"action": {"Halt": "stop"}}),
+                "halt",
+                false,
+            ),
+            (
+                serde_json::json!({"action": {"type": "Nudge", "text": "continue"}}),
+                "nudge",
+                true,
+            ),
+            (serde_json::json!({"recovery": "Prefill"}), "prefill", true),
+        ] {
+            let mut event = fields;
+            event["type"] = serde_json::json!(ty);
+            let mut recorder = Rx4TrajectoryRecorder::default();
+            record_rx4_event_value(&mut recorder, &event);
+            let (steps, _) = recorder.take_steps();
+            assert_eq!(steps.len(), 1, "{event}");
+            let step = &steps[0];
+            if ty == "Recovery" {
+                assert_eq!(step.action.as_deref(), Some(action), "{event}");
+            } else {
+                assert_eq!(step.action.as_deref(), Some("stuck_tool"), "{event}");
+                assert_eq!(step.action_args.as_deref(), Some(action), "{event}");
+            }
+            assert_eq!(step.success, success, "{event}");
+        }
+    }
 }
 
 #[test]
