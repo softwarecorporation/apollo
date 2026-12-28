@@ -187,7 +187,7 @@ impl AutonomousLoop {
 
         // Read the task ledger
         let todo_path = self.workspace.join(&self.config.todo_path);
-        let todo_content = match std::fs::read_to_string(&todo_path) {
+        let todo_content = match tokio::fs::read_to_string(&todo_path).await {
             Ok(c) => c.trim().to_string(),
             Err(e) => {
                 tracing::debug!("[autonomous] no TODO.md ({}), skipping", e);
@@ -354,7 +354,7 @@ struct GitBaseline {
 }
 
 async fn git(cwd: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
-    let output = tokio::process::Command::new("git")
+    let output = crate::tools::child_proc::isolated_git()
         .args(args)
         .current_dir(cwd)
         .output()
@@ -377,7 +377,7 @@ async fn check_git_workspace(workspace: &Path) -> anyhow::Result<GitBaseline> {
         &["diff", "--cached", "--quiet"][..],
         &["diff", "--quiet", "--", "."][..],
     ] {
-        let output = tokio::process::Command::new("git")
+        let output = crate::tools::child_proc::isolated_git()
             .args(args)
             .current_dir(workspace)
             .output()
@@ -561,7 +561,10 @@ async fn git_commit_and_push(
         "remote branch differs from the starting commit"
     );
     let refspec = format!("{commit_id}:{target}");
-    git(cwd, &["push", "--", remote, &refspec]).await?;
+    // The parent check above proves a fast-forward. Require that same parent
+    // at update time so a concurrent reset cannot be silently undone.
+    let lease = format!("--force-with-lease={target}:{}", baseline.head);
+    git(cwd, &["push", &lease, "--", remote, &refspec]).await?;
     tracing::info!("[autonomous] published commit {} to {}", commit_id, target);
     Ok(())
 }
@@ -579,7 +582,7 @@ mod tests {
             vec!["config", "user.name", "Test"],
             vec!["config", "user.email", "test@example.invalid"],
         ] {
-            assert!(tokio::process::Command::new("git")
+            assert!(crate::tools::child_proc::isolated_git()
                 .current_dir(&source)
                 .args(args)
                 .status()
@@ -589,7 +592,7 @@ mod tests {
         }
         std::fs::write(source.join("TODO.md"), "- [ ] task").unwrap();
         for args in [vec!["add", "TODO.md"], vec!["commit", "-m", "initial"]] {
-            assert!(tokio::process::Command::new("git")
+            assert!(crate::tools::child_proc::isolated_git()
                 .current_dir(&source)
                 .args(args)
                 .status()
