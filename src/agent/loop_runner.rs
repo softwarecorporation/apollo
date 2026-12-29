@@ -62,6 +62,10 @@ pub struct AgentRunner {
     #[cfg(feature = "zkr-memory")]
     zkr_config: crate::config::ZkrConfig,
     session_note_workspace: Option<PathBuf>,
+    /// Gate for skill inline shell: `policy.allow_shell` and
+    /// `policy.trusted_skill_dirs`. Off unless explicitly configured.
+    skill_allow_shell: bool,
+    trusted_skill_dirs: Vec<PathBuf>,
 }
 
 impl AgentRunner {
@@ -103,25 +107,31 @@ impl AgentRunner {
             #[cfg(feature = "zkr-memory")]
             zkr_config: crate::config::ZkrConfig::default(),
             session_note_workspace: None,
+            skill_allow_shell: false,
+            trusted_skill_dirs: Vec::new(),
         }
     }
 
     // ── Existing setters ──
 
     pub fn set_stream_sink(&self, tx: Option<crate::agent::stream::AgentStreamTx>) {
-        *self.stream_sink.write().unwrap() = tx;
+        *self.stream_sink.write().unwrap_or_else(|e| e.into_inner()) = tx;
     }
 
     /// The sink events go to: the per-turn sink of the current task if one is
     /// scoped, otherwise the process-wide sink.
     pub fn stream_sink(&self) -> Option<crate::agent::stream::AgentStreamTx> {
-        crate::agent::stream::current_turn_sink()
-            .or_else(|| self.stream_sink.read().unwrap().clone())
+        crate::agent::stream::current_turn_sink().or_else(|| {
+            self.stream_sink
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
     }
 
     #[cfg(feature = "swarm")]
     pub fn with_swarm(self, coordinator: Arc<crate::swarm::SwarmCoordinator>) -> Self {
-        *self.swarm.write().unwrap() = Some(coordinator);
+        *self.swarm.write().unwrap_or_else(|e| e.into_inner()) = Some(coordinator);
         self
     }
 
@@ -166,7 +176,7 @@ impl AgentRunner {
     }
 
     pub fn with_mode(self, mode: AgentMode) -> Self {
-        *self.mode.write().unwrap() = mode;
+        *self.mode.write().unwrap_or_else(|e| e.into_inner()) = mode;
         self
     }
 
@@ -176,14 +186,17 @@ impl AgentRunner {
         // accepted it, the log said so, and the agent could not call it.
         {
             let mut tools = self.tools.write().await;
+            let mut existing_names: std::collections::HashSet<_> =
+                tools.iter().map(|t| t.name().to_string()).collect();
             for tool in registry.tools() {
-                if tools.iter().any(|t| t.name() == tool.name()) {
+                if existing_names.contains(tool.name()) {
                     tracing::warn!(
                         "plugin tool '{}' shadows a built-in of the same name; keeping the built-in",
                         tool.name()
                     );
                     continue;
                 }
+                existing_names.insert(tool.name().to_string());
                 tools.push(Arc::clone(tool));
             }
         }
@@ -192,11 +205,11 @@ impl AgentRunner {
     }
 
     pub fn get_mode(&self) -> AgentMode {
-        self.mode.read().unwrap().clone()
+        self.mode.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_mode(&self, mode: AgentMode) {
-        *self.mode.write().unwrap() = mode;
+        *self.mode.write().unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
     pub fn mode_handle(&self) -> Arc<std::sync::RwLock<AgentMode>> {
@@ -204,11 +217,17 @@ impl AgentRunner {
     }
 
     pub fn add_hook(&self, hook: Arc<dyn ToolHook>) {
-        self.hooks.write().unwrap().push(hook);
+        self.hooks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(hook);
     }
 
     pub fn steer(&self, message: String) {
-        self.steering_queue.lock().unwrap().push(message);
+        self.steering_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(message);
     }
 
     pub fn with_workspace(mut self, workspace: PathBuf) -> Self {
@@ -247,6 +266,18 @@ impl AgentRunner {
         self
     }
 
+    /// Let skills under `trusted_dirs` run inline `!`cmd`` snippets, provided
+    /// `allow_shell` is set. Without this no skill runs any snippet.
+    pub fn with_skill_shell_policy(
+        mut self,
+        allow_shell: bool,
+        trusted_dirs: Vec<PathBuf>,
+    ) -> Self {
+        self.skill_allow_shell = allow_shell;
+        self.trusted_skill_dirs = trusted_dirs;
+        self
+    }
+
     pub async fn with_skills(self, skills: Vec<skills::Skill>) -> Self {
         *self.skills.write().await = skills;
         self
@@ -271,7 +302,7 @@ impl AgentRunner {
     }
 
     pub fn get_model(&self) -> String {
-        self.model.read().unwrap().clone()
+        self.model.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn get_default_model(&self) -> &str {
@@ -279,11 +310,11 @@ impl AgentRunner {
     }
 
     pub fn set_model(&self, model: impl Into<String>) {
-        *self.model.write().unwrap() = model.into();
+        *self.model.write().unwrap_or_else(|e| e.into_inner()) = model.into();
     }
 
     pub fn reset_model(&self) {
-        *self.model.write().unwrap() = self.default_model.clone();
+        *self.model.write().unwrap_or_else(|e| e.into_inner()) = self.default_model.clone();
     }
 
     pub async fn list_tools(&self) -> Vec<String> {
@@ -320,7 +351,7 @@ impl AgentRunner {
         #[cfg(feature = "swarm")]
         {
             let swarm_opt = {
-                let s = self.swarm.read().unwrap();
+                let s = self.swarm.read().unwrap_or_else(|e| e.into_inner());
                 s.clone()
             };
 
@@ -698,13 +729,22 @@ impl AgentRunner {
             if let Some((skill_name, location)) = matched {
                 let chat_id = msg.chat_id.clone();
                 let workspace = self.workspace.clone();
+                let allow_shell = self.skill_allow_shell;
+                let trusted_dirs = self.trusted_skill_dirs.clone();
                 let preprocessed = tokio::task::spawn_blocking(move || {
                     let content = std::fs::read_to_string(&location).ok()?;
+                    let trusted = skills::inline_shell_trusted(
+                        &location,
+                        allow_shell,
+                        &trusted_dirs,
+                        &workspace,
+                    );
                     Some(skills::preprocess_skill_content(
                         &content,
                         location.parent(),
                         Some(&chat_id),
                         Some(&workspace),
+                        trusted,
                     ))
                 })
                 .await?;
@@ -880,7 +920,7 @@ impl AgentRunner {
                 cost_tracker: Some(Arc::clone(&self.cost_tracker)),
                 // Both engines must run the same hooks and emit the same events.
                 hook_ctx: crate::agent::rotary_bridge::ToolHookContext::new(
-                    self.hooks.read().unwrap().clone(),
+                    self.hooks.read().unwrap_or_else(|e| e.into_inner()).clone(),
                     Some(Arc::clone(&self.plugin_registry)),
                 )
                 .with_hook_manager(Arc::clone(&self.hook_manager))
@@ -913,7 +953,7 @@ impl AgentRunner {
                     break result;
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
-                    let mut queue = steering_queue.lock().unwrap();
+                    let mut queue = steering_queue.lock().unwrap_or_else(|e| e.into_inner());
                     if !queue.is_empty() {
                         for steer_msg in queue.drain(..) {
                             tracing::info!(
@@ -933,10 +973,11 @@ impl AgentRunner {
         };
 
         if self.agent_config.trajectory_enabled {
+            let mut recorded =
+                std::mem::take(&mut *recorder.lock().unwrap_or_else(|e| e.into_inner()));
             let mut trajs = self.trajectories.write().await;
             if let Some(trajectory) = trajs.get_mut(chat_id) {
-                let mut recorder = recorder.lock().unwrap();
-                apply_recorded_steps(trajectory, &mut recorder);
+                apply_recorded_steps(trajectory, &mut recorded);
             }
         }
 

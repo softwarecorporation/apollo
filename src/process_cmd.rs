@@ -20,12 +20,14 @@ pub async fn run_argv_command(command: &str, timeout_secs: u64) -> anyhow::Resul
     let program = &parts[0];
     let args = &parts[1..];
 
-    let mut child = Command::new(program)
+    let mut child_cmd = Command::new(program);
+    child_cmd
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    crate::tools::child_proc::scrub(&mut child_cmd);
+    let mut child = child_cmd.spawn()?;
 
     let output = match crate::tools::child_proc::wait_with_timeout(
         &mut child,
@@ -98,10 +100,15 @@ mod tests {
     async fn a_timed_out_command_is_killed_not_left_running() {
         let tmp = tempfile::tempdir().unwrap();
         let marker = tmp.path().join("still-alive");
+        let sync = tmp.path().join("sync");
         let script = tmp.path().join("hold.sh");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\nsleep 3\ntouch '{}'\n", marker.display()),
+            format!(
+                "#!/bin/sh\nwhile [ ! -f '{}' ]; do sleep 0.1; done\ntouch '{}'\n",
+                sync.display(),
+                marker.display()
+            ),
         )
         .unwrap();
         #[cfg(unix)]
@@ -114,10 +121,24 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("timed out"), "got: {err}");
-        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        std::fs::write(&sync, "").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(
             !marker.exists(),
             "the killed command must not have kept running to completion"
         );
+    }
+
+    #[tokio::test]
+    async fn secrets_do_not_reach_the_child() {
+        std::env::set_var("APOLLO_MOCK_SECRET_TEST", "supersecret123");
+        let (out, ok) = run_argv_command("env", 5).await.unwrap();
+        std::env::remove_var("APOLLO_MOCK_SECRET_TEST");
+        assert!(ok);
+        assert!(
+            !out.contains("supersecret123"),
+            "secret-bearing variable reached the child"
+        );
+        assert!(out.contains("PATH="), "PATH must survive");
     }
 }

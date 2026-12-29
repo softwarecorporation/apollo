@@ -2,6 +2,56 @@
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-11-18
+
+### Fixed
+
+- Worktree Git commands withhold Apollo, AI-provider, and channel credentials
+  while preserving Git configuration, credential helpers, filters, and SSH access.
+- Self-update preserves credentials needed by Git and Cargo. The service restart
+  client receives a scrubbed environment while retaining the user bus address.
+- Swarm task completion fetches shared blockers together and preserves dependency,
+  completion, and failure behavior.
+
+### Upgrade requirements
+
+- WhatsApp requires `channel.settings.app_secret` (the Meta app secret).
+  Google Chat requires `channel.settings.audience` (the app's project number).
+  Both channels now fail at startup without these settings.
+- Before upgrading a Docker deployment, set `-e APOLLO_HTTP_TOKEN=<secret>`
+  and configure clients to send `Authorization: Bearer <secret>`. Without the
+  token the container refuses to start. It now runs as non-root; mounted
+  workspace directories must be writable by the container's `apollo` user.
+- `apollo mcp --port` now binds loopback by default. Remote access requires
+  an explicit `--host` and `APOLLO_HTTP_TOKEN`.
+- Skill inline command snippets stop running unless `policy.allow_shell` is
+  enabled and the skill is under `policy.trusted_skill_dirs` (empty by default).
+- An older MCP HTTP server exposed on `0.0.0.0` is an urgent security risk:
+  restrict access immediately while preparing the authenticated upgrade.
+
+### Security
+
+- `apollo mcp --port` now requires `Authorization: Bearer <token>` on `/mcp`,
+  `/` and `/chat` (same token and `Origin` refusal as the desktop HTTP API),
+  binds `127.0.0.1` by default (`--host` to change), and refuses a
+  non-loopback bind unless `APOLLO_HTTP_TOKEN` is set. The Docker image runs
+  as a non-root user and needs `-e APOLLO_HTTP_TOKEN=…`.
+- MCP `tools/call` (stdio and HTTP) runs through the permission hooks, so
+  `agent.permissions.deny`/`allow` apply to it like any agent tool call.
+- Webhook channels verify every POST delivery: WhatsApp checks
+  `X-Hub-Signature-256` (new required `app_secret` setting), Google Chat and
+  Teams check the platform's RS256 JWT (Google Chat needs the new required
+  `audience` setting, the app's project number). Unverified POSTs get 401.
+  WhatsApp's GET subscription challenge is still checked against
+  `verify_token` only, as Meta specifies.
+- `[channel].allowed_chat_ids` / `allowed_sender_ids` are enforced on every
+  channel, not only Telegram. A configured sender list no longer admits
+  messages with an empty sender id, and a blank list entry matches nothing.
+- Skill `!`cmd`` snippets only run when `policy.allow_shell` is on and the
+  skill lives under `policy.trusted_skill_dirs` (empty by default).
+
+## [0.8.0] - 2026-10-15
+
 ### Security
 
 - `expand_inline_shell` no longer runs skill snippets through `sh -c`;
