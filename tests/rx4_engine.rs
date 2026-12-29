@@ -1245,16 +1245,22 @@ async fn rx4_bridge_records_reclaimed_read_result_exactly_once() {
     }
     let (steps, _) = recorder.lock().unwrap().take_steps();
     assert_eq!(steps.len(), 3, "{steps:?}");
-    let reads: Vec<_> = steps
-        .iter()
-        .filter(|step| step.action.as_deref() == Some("read"))
-        .map(|step| (step.success, step.observation.as_deref()))
-        .collect();
-    assert_eq!(reads, [(true, Some("read complete"))], "{steps:?}");
+    for (name, output) in [
+        ("read", "read complete"),
+        ("grep", "grep complete"),
+        ("write", "write complete"),
+    ] {
+        assert!(
+            steps.iter().any(|step| step.action.as_deref() == Some(name)
+                && step.success
+                && step.observation.as_deref() == Some(output)),
+            "{steps:?}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn cancelling_a_recording_drops_pending_reads_and_skips_the_write() {
+async fn cancelling_a_recording_marks_both_reads_failed_and_skips_the_write() {
     let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
     let (mut bridge, _) = delayed_read_batch(starts);
     let recorder = Arc::new(Mutex::new(Rx4TrajectoryRecorder::default()));
@@ -1280,8 +1286,19 @@ async fn cancelling_a_recording_drops_pending_reads_and_skips_the_write() {
         Some(rx4::agent::AgentError::Cancelled)
     ));
     assert!(started.try_recv().is_err(), "write ran after cancellation");
-    let (steps, _) = recorder.lock().unwrap().take_steps();
-    assert!(steps.iter().all(|step| !step.success), "{steps:?}");
+    let mut trajectory = apollo::trajectory::Trajectory::new("test", "session", "model");
+    apply_recorded_steps(&mut trajectory, &mut recorder.lock().unwrap());
+    assert_eq!(trajectory.tool_calls, 2);
+    let steps = trajectory.steps;
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    for name in ["read", "grep"] {
+        assert!(
+            steps.iter().any(|step| step.action.as_deref() == Some(name)
+                && !step.success
+                && step.observation.as_deref() == Some("turn cancelled")),
+            "{steps:?}"
+        );
+    }
 }
 
 #[test]

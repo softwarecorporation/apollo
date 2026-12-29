@@ -1026,6 +1026,7 @@ fn model_registry_for(provider: &dyn UnthinkclawProvider, model: &str) -> rx4::M
 pub struct RotaryAgentBridge {
     agent: rx4::Agent,
     hook_ctx: ToolHookContext,
+    trajectory_recorders: Vec<Arc<std::sync::Mutex<Rx4TrajectoryRecorder>>>,
     /// Conversation messages maintained in rx4 format (per-session)
     messages: Vec<Message>,
     pty: Option<Arc<PtyWorker>>,
@@ -1090,6 +1091,7 @@ impl RotaryAgentBridge {
         Self {
             agent,
             hook_ctx: config.hook_ctx,
+            trajectory_recorders: Vec::new(),
             messages: Vec::new(),
             pty: Some(runtime_pty_worker(&config.tools)),
         }
@@ -1167,6 +1169,7 @@ impl RotaryAgentBridge {
         // real results instead of switching to background placeholders.
         self.agent.async_tools.enabled = true;
         self.agent.async_tools.sync_window = std::time::Duration::MAX;
+        self.trajectory_recorders.push(Arc::clone(&recorder));
         self.agent.subscribe(move |event| {
             recorder
                 .lock()
@@ -1200,7 +1203,22 @@ impl RotaryAgentBridge {
             }
         });
 
-        self.agent.prompt(prompt).await?;
+        let result = self.agent.prompt(prompt).await;
+        if matches!(result, Err(rx4::agent::AgentError::Cancelled)) {
+            // rx4 aborts sibling reads without emitting ToolExecutionEnd.
+            for recorder in &self.trajectory_recorders {
+                let mut recorder = recorder.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pending: Vec<_> = recorder.pending.keys().cloned().collect();
+                pending.sort_unstable();
+                for id in pending {
+                    recorder.on_event(&rx4::Event::ToolExecutionEnd(rx4::ToolResult::err(
+                        id,
+                        "turn cancelled",
+                    )));
+                }
+            }
+        }
+        result?;
 
         let response = last_response.read().clone();
         Ok(response)
