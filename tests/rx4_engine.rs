@@ -36,12 +36,13 @@ use std::time::Duration;
 
 const FINAL_REPLY: &str = "the file says hello";
 
-/// A provider that calls `probe` once, then answers with text.
+/// A provider that requests one batch of tools (`probe` by default), then answers with text.
 ///
 /// It also records the system prompt and tool specs it was handed, so the test
 /// can assert apollo's context assembly still reaches the model under rx4.
 struct ToolThenTextProvider {
     calls: AtomicUsize,
+    tool_calls: Vec<ToolCall>,
     seen_system: Mutex<Vec<String>>,
     seen_tools: Mutex<Vec<Vec<String>>>,
     seen_messages: Mutex<Vec<Vec<String>>>,
@@ -49,8 +50,17 @@ struct ToolThenTextProvider {
 
 impl ToolThenTextProvider {
     fn new() -> Self {
+        Self::with_tool_calls(vec![ToolCall {
+            id: "call_1".to_string(),
+            name: "probe".to_string(),
+            arguments: r#"{"path":"hello.txt"}"#.to_string(),
+        }])
+    }
+
+    fn with_tool_calls(tool_calls: Vec<ToolCall>) -> Self {
         Self {
             calls: AtomicUsize::new(0),
+            tool_calls,
             seen_system: Mutex::new(Vec::new()),
             seen_tools: Mutex::new(Vec::new()),
             seen_messages: Mutex::new(Vec::new()),
@@ -99,11 +109,7 @@ impl Provider for ToolThenTextProvider {
         if n == 0 {
             Ok(ChatResponse {
                 text: None,
-                tool_calls: vec![ToolCall {
-                    id: "call_1".to_string(),
-                    name: "probe".to_string(),
-                    arguments: r#"{"path":"hello.txt"}"#.to_string(),
-                }],
+                tool_calls: self.tool_calls.clone(),
                 usage: None,
             })
         } else {
@@ -1139,6 +1145,66 @@ fn rx4_parallel_tool_results_keep_their_own_names_and_arguments() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn rx4_bridge_records_reclaimed_read_result_exactly_once() {
+    struct DelayedTool(&'static str, Duration);
+
+    #[async_trait]
+    impl Tool for DelayedTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.0.into(),
+                description: self.0.into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }
+        }
+
+        async fn execute(&self, _arguments: &str) -> anyhow::Result<ToolResult> {
+            tokio::time::sleep(self.1).await;
+            Ok(ToolResult::success(format!("{} complete", self.0)))
+        }
+    }
+
+    // With hedging, the read outlasts the sync window but finishes during the
+    // serial write. rx4 0.7.5 reclaims it without BackgroundResultArrived (#86).
+    let tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(DelayedTool("read", Duration::from_millis(20))),
+        Arc::new(DelayedTool("write", Duration::from_millis(40))),
+    ];
+    let calls = tools
+        .iter()
+        .map(|tool| ToolCall {
+            id: format!("call_{}", tool.name()),
+            name: tool.name().into(),
+            arguments: "{}".into(),
+        })
+        .collect();
+    let provider = Arc::new(ToolThenTextProvider::with_tool_calls(calls));
+    let mut bridge = rotary_bridge_for_tools(provider.clone(), tools);
+    bridge.agent_mut().async_tools.sync_window = Duration::from_millis(5);
+    let recorder = Arc::new(Mutex::new(Rx4TrajectoryRecorder::default()));
+    bridge.subscribe_trajectory(Arc::clone(&recorder));
+    bridge.run_prompt("read then write").await.unwrap();
+
+    let messages = provider.seen_messages.lock().unwrap();
+    let follow_up = messages.get(1).expect("missing next provider request");
+    for output in ["read complete", "write complete"] {
+        assert!(follow_up.iter().any(|m| m == output), "missing {output}");
+    }
+    let (steps, _) = recorder.lock().unwrap().take_steps();
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    let reads: Vec<_> = steps
+        .iter()
+        .filter(|step| step.action.as_deref() == Some("read"))
+        .map(|step| (step.success, step.observation.as_deref()))
+        .collect();
+    assert_eq!(reads, [(true, Some("read complete"))], "{steps:?}");
+}
+
 #[test]
 fn rx4_background_results_correct_the_original_steps_once() {
     let mut recorder = Rx4TrajectoryRecorder::default();
@@ -1388,9 +1454,12 @@ impl Provider for SilentProvider {
     }
 }
 
-fn rotary_bridge_for_tools(tools: Vec<Arc<dyn Tool>>) -> RotaryAgentBridge {
+fn rotary_bridge_for_tools(
+    provider: Arc<dyn Provider>,
+    tools: Vec<Arc<dyn Tool>>,
+) -> RotaryAgentBridge {
     RotaryAgentBridge::new(RotaryBridgeConfig {
-        provider: Arc::new(SilentProvider),
+        provider,
         tools,
         system_prompt: String::new(),
         model: "test".into(),
@@ -1419,7 +1488,7 @@ async fn rx4_bridge_write_stdin_uses_the_pty_worker() {
         "rotary run path must attach the shell worker"
     );
 
-    let bridge = rotary_bridge_for_tools(tools).with_pty_worker(attached);
+    let bridge = rotary_bridge_for_tools(Arc::new(SilentProvider), tools).with_pty_worker(attached);
     assert!(
         bridge
             .pty_worker()
