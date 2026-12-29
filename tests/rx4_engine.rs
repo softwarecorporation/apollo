@@ -1295,7 +1295,7 @@ async fn cancelling_a_recording_marks_both_reads_failed_and_skips_the_write() {
         assert!(
             steps.iter().any(|step| step.action.as_deref() == Some(name)
                 && !step.success
-                && step.observation.as_deref() == Some("turn cancelled")),
+                && step.observation.as_deref() == Some("[REDACTED]")),
             "{steps:?}"
         );
     }
