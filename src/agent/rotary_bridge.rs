@@ -193,6 +193,17 @@ impl Rx4TrajectoryRecorder {
         record_rx4_event(self, event);
     }
 
+    pub(super) fn cancel_pending(&mut self) {
+        let mut pending: Vec<_> = self.pending.keys().cloned().collect();
+        pending.sort_unstable();
+        for id in pending {
+            self.on_event(&rx4::Event::ToolExecutionEnd(rx4::ToolResult::err(
+                id,
+                "turn cancelled",
+            )));
+        }
+    }
+
     pub fn take_steps(&mut self) -> (Vec<TrajectoryStep>, usize) {
         self.completed_tools = 0;
         self.result_steps.clear();
@@ -1207,15 +1218,10 @@ impl RotaryAgentBridge {
         if matches!(result, Err(rx4::agent::AgentError::Cancelled)) {
             // rx4 aborts sibling reads without emitting ToolExecutionEnd.
             for recorder in &self.trajectory_recorders {
-                let mut recorder = recorder.lock().unwrap_or_else(|e| e.into_inner());
-                let mut pending: Vec<_> = recorder.pending.keys().cloned().collect();
-                pending.sort_unstable();
-                for id in pending {
-                    recorder.on_event(&rx4::Event::ToolExecutionEnd(rx4::ToolResult::err(
-                        id,
-                        "turn cancelled",
-                    )));
-                }
+                recorder
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cancel_pending();
             }
         }
         result?;

@@ -1176,6 +1176,39 @@ impl Tool for DelayedTool {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn timing_out_a_turn_preserves_the_interrupted_tool_on_the_chat() {
+    let h = harness().await;
+    let runner = h.runner.with_memory_enabled(false);
+    let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *runner.tools.write().await = vec![Arc::new(DelayedTool {
+        name: "probe",
+        delay: Duration::from_secs(60),
+        starts,
+    })];
+    let msg = message("timed-out", "read hello.txt");
+    let channel = NullChannel::new("test");
+    let mut turn = Box::pin(runner.handle_message(&msg, &channel));
+    let (name, _finished) = tokio::select! {
+        start = started.recv() => start.unwrap(),
+        result = &mut turn => panic!("turn ended before the tool started: {result:?}"),
+    };
+    assert_eq!(name, "probe");
+    assert!(tokio::time::timeout(Duration::from_millis(10), turn)
+        .await
+        .is_err());
+
+    let trajectory = runner.get_trajectory(&msg.chat_id).await.unwrap();
+    assert_eq!(trajectory.iterations, 1);
+    assert_eq!(trajectory.tool_calls, 1);
+    assert_eq!(trajectory.steps.len(), 1);
+    let step = &trajectory.steps[0];
+    assert_eq!(step.action.as_deref(), Some("probe"));
+    assert!(!step.success);
+    assert_eq!(step.action_args.as_deref(), Some("[REDACTED]"));
+    assert_eq!(step.observation.as_deref(), Some("[REDACTED]"));
+}
+
 fn delayed_read_batch(
     starts: tokio::sync::mpsc::UnboundedSender<ToolStarted>,
 ) -> (RotaryAgentBridge, Arc<ToolThenTextProvider>) {
