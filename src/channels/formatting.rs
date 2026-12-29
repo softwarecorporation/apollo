@@ -174,6 +174,11 @@ fn split_blocks(text: &str) -> Vec<String> {
 
     for line in text.lines() {
         let trimmed = line.trim_start();
+        // A closing fence ends a Telegram message. Its separator lines don't
+        // belong at the top of the next message, but indentation does.
+        if !blocks.is_empty() && current.is_empty() && trimmed.is_empty() {
+            continue;
+        }
         if trimmed.starts_with("```") {
             if !current.trim().is_empty() && !in_code_block {
                 blocks.push(current.trim_end().to_string());
@@ -501,6 +506,15 @@ mod tests {
             let fences = chunk.matches("```").count();
             assert!(fences == 0 || fences == 2, "unbalanced fences in {chunk:?}");
         }
+    }
+
+    #[test]
+    fn telegram_chunker_skips_blank_lines_after_fences_but_keeps_indentation() {
+        let code = "```rust\n\n    fn a() {}\n```";
+        let prose = "  indented\n\nnext";
+        let input = format!("{code}\n\n{prose}\n\n{code}\n \n\n{prose}");
+        let chunks = chunk_outgoing_text(FormatTarget::Telegram, &input, code.len());
+        assert_eq!(chunks, [code, prose, code, prose]);
     }
 
     #[test]
