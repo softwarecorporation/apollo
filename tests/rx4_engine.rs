@@ -1110,6 +1110,82 @@ fn rx4_legacy_step_literals_and_serialization_are_unchanged() {
 }
 
 #[test]
+fn rx4_parallel_tool_results_keep_their_own_names_and_arguments() {
+    let mut recorder = Rx4TrajectoryRecorder::default();
+    for (id, name, args) in [
+        ("a", "read", "one"),
+        ("b", "grep", "two"),
+        ("c", "read", "three"),
+    ] {
+        recorder.on_event(&rx4::Event::ToolExecutionStart(rx4::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: args.into(),
+        }));
+    }
+    for id in ["b", "c", "a"] {
+        recorder.on_event(&rx4::Event::ToolExecutionEnd(rx4::ToolResult::ok(id, id)));
+    }
+    let (steps, _) = recorder.take_steps();
+    assert_eq!(steps.len(), 3);
+    for (step, (name, args, result)) in steps.iter().zip([
+        ("grep", "two", "b"),
+        ("read", "three", "c"),
+        ("read", "one", "a"),
+    ]) {
+        assert_eq!(step.action.as_deref(), Some(name));
+        assert_eq!(step.action_args.as_deref(), Some(args));
+        assert_eq!(step.observation.as_deref(), Some(result));
+    }
+}
+
+#[test]
+fn rx4_background_results_correct_the_original_steps_once() {
+    let mut recorder = Rx4TrajectoryRecorder::default();
+    let call = |id: &str| rx4::ToolCall {
+        id: id.into(),
+        name: "web_fetch".into(),
+        arguments: id.into(),
+    };
+    for id in ["a", "b"] {
+        recorder.on_event(&rx4::Event::ToolExecutionStart(call(id)));
+        recorder.on_event(&rx4::Event::ToolExecutionEnd(rx4::ToolResult::ok(
+            id,
+            "[running in background]",
+        )));
+        recorder.on_event(&rx4::Event::ToolBackgrounded(call(id)));
+    }
+    recorder.on_event(&rx4::Event::Error("unrelated".into()));
+    for (id, is_error) in [("b", false), ("a", true), ("a", false)] {
+        recorder.on_event(&rx4::Event::BackgroundResultArrived {
+            call: call(id),
+            is_error,
+        });
+    }
+    let mut trajectory = apollo::trajectory::Trajectory::new("test", "session", "model");
+    apply_recorded_steps(&mut trajectory, &mut recorder);
+    assert_eq!(trajectory.tool_calls, 2);
+    assert_eq!(trajectory.steps.len(), 3);
+    assert!(!trajectory.steps[0].success);
+    assert!(trajectory.steps[1].success);
+    assert!(!trajectory.steps[2].success);
+
+    recorder.on_event(&rx4::Event::ToolExecutionEnd(rx4::ToolResult::ok(
+        "c", "pending",
+    )));
+    recorder.on_event(&rx4::Event::ToolBackgrounded(call("c")));
+    recorder.on_event(&rx4::Event::BackgroundResultArrived {
+        call: call("c"),
+        is_error: true,
+    });
+    let (steps, _) = recorder.take_steps();
+    assert_eq!(
+        steps[0].observation.as_deref(),
+        Some("background tool failed")
+    );
+}
+
+#[test]
 fn rx4_public_take_steps_drains_tool_completion_counts() {
     let mut recorder = Rx4TrajectoryRecorder::default();
     record_rx4_event(&mut recorder, &rx4::Event::TurnStart { turn: 0 });
@@ -1596,6 +1672,41 @@ fn rx4_json_recovery_actions_reject_unsupported_values() {
             assert_eq!(steps[0].action.as_deref(), Some("failure"), "{event}");
             assert!(!steps[0].success, "{event}");
         }
+    }
+}
+
+#[test]
+fn rx4_string_recovery_actions_preserve_explicit_source_metadata() {
+    for (metadata, name, args) in [
+        (
+            serde_json::json!({"source":"stuck_tool"}),
+            "stuck_tool",
+            Some("nudge"),
+        ),
+        (
+            serde_json::json!({"kind":"stuck-tool"}),
+            "stuck_tool",
+            Some("nudge"),
+        ),
+        (
+            serde_json::json!({"source":"empty_turn"}),
+            "nudge",
+            Some("empty_turn"),
+        ),
+        (serde_json::json!({}), "nudge", None),
+    ] {
+        let mut event = serde_json::json!({"type":"Recovery", "action":"Nudge", "text":"continue"});
+        event
+            .as_object_mut()
+            .unwrap()
+            .extend(metadata.as_object().unwrap().clone());
+        let mut recorder = Rx4TrajectoryRecorder::default();
+        record_rx4_event_value(&mut recorder, &event);
+        let (steps, _) = recorder.take_steps();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].action.as_deref(), Some(name));
+        assert_eq!(steps[0].action_args.as_deref(), args);
+        assert_eq!(steps[0].observation.as_deref(), Some("continue"));
     }
 }
 

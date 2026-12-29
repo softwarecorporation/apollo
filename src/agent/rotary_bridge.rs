@@ -15,6 +15,7 @@
 //! unique features (channels, swarm, cron, heartbeat, autonomous mode,
 //! plugins, MCP) as the outer shell.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rx4::provider::{
@@ -180,7 +181,8 @@ pub async fn execute_tool_with_hooks(
 
 #[derive(Debug, Default)]
 pub struct Rx4TrajectoryRecorder {
-    pending: Option<(String, String)>,
+    pending: HashMap<String, (String, String)>,
+    result_steps: HashMap<String, usize>,
     steps: Vec<TrajectoryStep>,
     iterations: usize,
     completed_tools: usize,
@@ -193,6 +195,7 @@ impl Rx4TrajectoryRecorder {
 
     pub fn take_steps(&mut self) -> (Vec<TrajectoryStep>, usize) {
         self.completed_tools = 0;
+        self.result_steps.clear();
         (
             std::mem::take(&mut self.steps),
             std::mem::take(&mut self.iterations),
@@ -206,14 +209,19 @@ pub fn record_rx4_event(recorder: &mut Rx4TrajectoryRecorder, event: &rx4::Event
             recorder.iterations += 1;
         }
         rx4::Event::ToolExecutionStart(call) => {
-            recorder.pending = Some((call.name.clone(), call.arguments.clone()));
+            recorder
+                .pending
+                .insert(call.id.clone(), (call.name.clone(), call.arguments.clone()));
         }
         rx4::Event::ToolExecutionEnd(result) => {
             recorder.completed_tools += 1;
             let (action, action_args) = recorder
                 .pending
-                .take()
+                .remove(&result.id)
                 .unwrap_or_else(|| ("tool".to_string(), String::new()));
+            recorder
+                .result_steps
+                .insert(result.id.clone(), recorder.steps.len());
             recorder.steps.push(TrajectoryStep {
                 step: recorder.steps.len() + 1,
                 thought: None,
@@ -227,6 +235,24 @@ pub fn record_rx4_event(recorder: &mut Rx4TrajectoryRecorder, event: &rx4::Event
                 if let Some(locator) = spill_locator(&result.content) {
                     record_spill_notice(recorder, locator);
                 }
+            }
+        }
+        rx4::Event::ToolBackgrounded(call) => {
+            // rx4 reports a successful placeholder before the tool has finished.
+            if let Some(&index) = recorder.result_steps.get(&call.id) {
+                recorder.steps[index].success = false;
+            }
+        }
+        rx4::Event::BackgroundResultArrived { call, is_error } => {
+            if let Some(index) = recorder.result_steps.remove(&call.id) {
+                let step = &mut recorder.steps[index];
+                step.success = !is_error;
+                // The event contains the outcome, not the tool's output.
+                step.observation = Some(if *is_error {
+                    "background tool failed".into()
+                } else {
+                    "background tool completed".into()
+                });
             }
         }
         rx4::Event::GuardrailWarning { tool, reason }
@@ -537,6 +563,7 @@ pub fn record_rx4_event_value(recorder: &mut Rx4TrajectoryRecorder, value: &serd
             let reason = json_text(value, &["reason", "text", "message"]);
             if let Some(kind) = value
                 .get("action")
+                .filter(|_| value.get("source").is_none() && value.get("kind").is_none())
                 .and_then(|v| v.as_str())
                 .and_then(recovery_kind_from_name)
             {
