@@ -135,6 +135,17 @@ impl AutonomousLoop {
         }
     }
 
+    async fn save_status(&self) -> bool {
+        let status = self.status.clone();
+        let path = self.status_path.clone();
+        tokio::task::spawn_blocking(move || Self::save_status_to_file(&status, &path))
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("[autonomous] status writer failed: {}", e);
+                false
+            })
+    }
+
     pub fn start_fresh(&mut self) {
         if self.status.state == AutonomousState::Running {
             tracing::error!("[autonomous] interrupted run requires manual recovery");
@@ -192,14 +203,14 @@ impl AutonomousLoop {
             Err(e) => {
                 tracing::debug!("[autonomous] no TODO.md ({}), skipping", e);
                 self.status.state = AutonomousState::Idle;
-                Self::save_status_to_file(&self.status, &self.status_path);
+                self.save_status().await;
                 return;
             }
         };
 
         if todo_content.is_empty() || todo_content == "## Implemented\n\n## Pending\n" {
             self.status.state = AutonomousState::Idle;
-            Self::save_status_to_file(&self.status, &self.status_path);
+            self.save_status().await;
             return;
         }
 
@@ -212,7 +223,7 @@ impl AutonomousLoop {
                     tracing::error!("[autonomous] refusing to start: {}", e);
                     self.status.paused = true;
                     self.status.state = AutonomousState::Failed;
-                    Self::save_status_to_file(&self.status, &self.status_path);
+                    self.save_status().await;
                     return;
                 }
             }
@@ -220,7 +231,7 @@ impl AutonomousLoop {
 
         self.status.state = AutonomousState::Running;
         self.status.current_task = Some("processing TODO.md".into());
-        if !Self::save_status_to_file(&self.status, &self.status_path) {
+        if !self.save_status().await {
             tracing::error!("[autonomous] refusing to start without a saved running status");
             return;
         }
@@ -277,7 +288,7 @@ impl AutonomousLoop {
                                 tracing::error!("[autonomous] publication refused: {}", e);
                                 self.status.state = AutonomousState::Failed;
                                 self.status.paused = true;
-                                Self::save_status_to_file(&self.status, &self.status_path);
+                                self.save_status().await;
                                 return;
                             }
                             self.status.consecutive_failures = 0;
@@ -321,7 +332,7 @@ impl AutonomousLoop {
             }
         }
 
-        Self::save_status_to_file(&self.status, &self.status_path);
+        self.save_status().await;
     }
 }
 
@@ -639,14 +650,15 @@ mod tests {
         };
 
         // First creation
-        let aloop = AutonomousLoop::new(config.clone(), checkout.clone());
-        AutonomousLoop::save_status_to_file(
-            &aloop.status,
-            &checkout.workspace().join("test-status.toml"),
-        );
+        let mut aloop = AutonomousLoop::new(config.clone(), checkout.clone());
+        aloop.status.state = AutonomousState::Running;
+        assert!(aloop.save_status().await);
 
         // Second creation should load saved state
         let aloop2 = AutonomousLoop::new(config, checkout);
-        assert_eq!(aloop2.status.state, aloop.status.state);
+        assert_eq!(aloop2.status.state, AutonomousState::Running);
+
+        aloop.status_path = dir.path().to_path_buf();
+        assert!(!aloop.save_status().await);
     }
 }
