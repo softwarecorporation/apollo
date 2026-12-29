@@ -1162,9 +1162,11 @@ impl RotaryAgentBridge {
 
     pub fn subscribe_trajectory(&mut self, recorder: Arc<std::sync::Mutex<Rx4TrajectoryRecorder>>) {
         // rx4 0.7.5 silently replaces a background placeholder when a tool
-        // finishes during a later batch. Wait for real outcomes while recording;
-        // independent calls within each batch still run in parallel.
-        self.agent.async_tools.enabled = false;
+        // finishes during a later batch. Only the timed receive also watches
+        // cancellation and aborts sibling reads. Keep that path, but wait for
+        // real results instead of switching to background placeholders.
+        self.agent.async_tools.enabled = true;
+        self.agent.async_tools.sync_window = std::time::Duration::MAX;
         self.agent.subscribe(move |event| {
             recorder
                 .lock()
