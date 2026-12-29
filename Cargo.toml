@@ -4,14 +4,14 @@ resolver = "2"
 
 [package]
 name = "apollo-agent"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 description = "Local-first Rust AI agent runtime — Telegram-first, trait-driven, SurrealDB + RocksDB state layer."
 license = "MPL-2.0"
 readme = "README.md"
 documentation = "https://docs.rs/apollo-agent"
-repository = "https://github.com/tschk/apollo"
-homepage = "https://github.com/tschk/apollo"
+repository = "https://github.com/softwarecorporation/apollo"
+homepage = "https://github.com/softwarecorporation/apollo"
 keywords = ["agent", "ai", "llm", "telegram", "automation"]
 categories = ["command-line-utilities", "web-programming::http-client"]
 exclude = ["/.cursor/", "/memory/", "/USER.md", "/SOUL.md", "/IDENTITY.md", "/MEMORY.md", "/NOW.md", "/HEARTBEAT.md", "/gemini.md", "/apollo.json", "/docs/screenshots/"]
@@ -55,12 +55,12 @@ channel-cli = []
 channel-telegram = []
 channel-discord = ["dep:tokio-tungstenite"]
 channel-slack = []
-channel-whatsapp = []
+channel-whatsapp = ["dep:hmac"]
 channel-signal = []
 channel-matrix = []
 channel-irc = []
 channel-googlechat = ["dep:jsonwebtoken"]
-channel-msteams = []
+channel-msteams = ["dep:jsonwebtoken"]
 
 # Providers — pick what you need
 provider-copilot = []
@@ -144,6 +144,7 @@ darash = "0.6.0"
 
 # Crypto (credential security)
 sha2 = "0.10"
+hmac = { version = "0.12", optional = true }
 aes-gcm = "0.10"
 rand = "0.8"
 
