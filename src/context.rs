@@ -124,6 +124,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn should_respond_filters_chatter_only_in_groups() {
+        for (is_group, text, expected) in [
+            (false, "Lunch at noon?", true),
+            (true, "Lunch at noon?", false),
+            (true, "   ", false),
+            (true, "  /start", true),
+            (true, "!status", true),
+            (true, "hi @APOLLO", true),
+            (true, "What can you do?", true),
+        ] {
+            let msg = IncomingMessage {
+                id: "1".into(),
+                sender_id: "2".into(),
+                sender_name: None,
+                chat_id: "3".into(),
+                text: text.into(),
+                is_group,
+                reply_to: None,
+                timestamp: chrono::Utc::now(),
+            };
+            assert_eq!(should_respond(&msg), expected, "{is_group}: {text:?}");
+        }
+    }
+
+    #[test]
     fn test_routing_guidance_not_group() {
         assert_eq!(routing_guidance(false, "telegram"), None);
     }
