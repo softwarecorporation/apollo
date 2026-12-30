@@ -105,6 +105,42 @@ pub fn isolated_git() -> tokio::process::Command {
     command
 }
 
+/// `kill_on_drop` covers the direct child, not writers started by a shell.
+/// Keep the group armed until the command and its output have completed.
+pub(crate) struct ProcessGroup(Option<u32>);
+
+pub(crate) fn spawn_in_group(
+    command: &mut tokio::process::Command,
+) -> std::io::Result<(tokio::process::Child, ProcessGroup)> {
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command.kill_on_drop(true).spawn()?;
+    let group = ProcessGroup(child.id());
+    Ok((child, group))
+}
+
+impl ProcessGroup {
+    pub(crate) fn disarm(mut self) {
+        self.0 = None;
+    }
+
+    pub(super) fn terminate(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0.take() {
+            // SAFETY: pid is the process-group leader created by this command.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
 /// Wait for a child, reading both pipes concurrently so a chatty command
 /// cannot deadlock by filling a pipe buffer, and killing it if the deadline
 /// passes.
@@ -115,6 +151,16 @@ pub fn isolated_git() -> tokio::process::Command {
 pub async fn wait_with_timeout(
     child: &mut tokio::process::Child,
     timeout: std::time::Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    wait_with_timeout_and_reader(child, timeout, None).await
+}
+
+/// A PTY drains through a separate reader. Its EOF must share the child's
+/// deadline because descendants can keep the slave open after the child exits.
+pub(super) async fn wait_with_timeout_and_reader(
+    child: &mut tokio::process::Child,
+    timeout: std::time::Duration,
+    mut reader: Option<tokio::task::JoinHandle<()>>,
 ) -> std::io::Result<Option<std::process::Output>> {
     use tokio::io::AsyncReadExt;
 
@@ -139,6 +185,9 @@ pub async fn wait_with_timeout(
                 let (_, _, status) = tokio::join!(read_out, read_err, child.wait());
                 status?
             };
+            if let Some(handle) = &mut reader {
+                handle.await.map_err(std::io::Error::other)?;
+            }
             Ok::<_, std::io::Error>(std::process::Output {
                 status,
                 stdout,
@@ -151,6 +200,9 @@ pub async fn wait_with_timeout(
     match collected {
         Ok(output) => output.map(Some),
         Err(_) => {
+            if let Some(handle) = reader {
+                handle.abort();
+            }
             let _ = child.kill().await;
             Ok(None)
         }
