@@ -41,6 +41,27 @@ pub fn runtime_pty_worker(tools: &[Arc<dyn UnthinkclawTool>]) -> Arc<PtyWorker> 
 
 type TurnToolQueue =
     tokio::sync::mpsc::UnboundedSender<futures_util::future::BoxFuture<'static, ()>>;
+type ToolSlot = parking_lot::Mutex<Option<TurnToolQueue>>;
+
+struct PromptGuard<'a> {
+    slot: &'a ToolSlot,
+    cancellation: rx4::agent::CancellationHandle,
+    recorders: &'a [Arc<std::sync::Mutex<Rx4TrajectoryRecorder>>],
+}
+
+impl Drop for PromptGuard<'_> {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+        self.slot.lock().take();
+        // rx4 aborts sibling reads without emitting ToolExecutionEnd.
+        for recorder in self.recorders {
+            recorder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel_pending();
+        }
+    }
+}
 
 /// Everything a tool call must be wrapped in.
 ///
@@ -55,7 +76,6 @@ pub struct ToolHookContext {
     plugins: Option<Arc<tokio::sync::RwLock<PluginRegistry>>>,
     hook_manager: Option<Arc<HookManager>>,
     stream: Option<AgentStreamTx>,
-    turn_tools: Option<TurnToolQueue>,
 }
 
 impl ToolHookContext {
@@ -68,13 +88,7 @@ impl ToolHookContext {
             plugins,
             hook_manager: None,
             stream: None,
-            turn_tools: None,
         }
-    }
-
-    pub(super) fn with_turn_tools(mut self, queue: TurnToolQueue) -> Self {
-        self.turn_tools = Some(queue);
-        self
     }
 
     /// Attach the lifecycle hook manager, so plugins observing tool calls see
@@ -951,6 +965,15 @@ pub fn register_apollo_tools(
     tools: &[Arc<dyn UnthinkclawTool>],
     hook_ctx: &ToolHookContext,
 ) {
+    register_tools_with_owner(registry, tools, hook_ctx, None);
+}
+
+fn register_tools_with_owner(
+    registry: &mut rx4::ToolRegistry,
+    tools: &[Arc<dyn UnthinkclawTool>],
+    hook_ctx: &ToolHookContext,
+    owner: Option<&Arc<ToolSlot>>,
+) {
     use rx4::guardrails::classify_tool;
     use rx4::{ToolDefinition, ToolEffect, ToolExecuteBox};
 
@@ -961,10 +984,10 @@ pub fn register_apollo_tools(
         let parameters_json = serde_json::to_string(&spec.parameters).unwrap_or_default();
 
         let tool_clone = Arc::clone(tool);
-        let mut hook_ctx = hook_ctx.clone();
-        let turn_tools = hook_ctx.turn_tools.take();
+        let hook_ctx = hook_ctx.clone();
+        let owner = owner.cloned();
         let tool_name = name.clone();
-        let execute: ToolExecuteBox = Box::new(move |_ctx, args| {
+        let execute: ToolExecuteBox = Box::new(move |ctx, args| {
             let tool = Arc::clone(&tool_clone);
             let hook_ctx = hook_ctx.clone();
             let tool_name = tool_name.clone();
@@ -980,8 +1003,14 @@ pub fn register_apollo_tools(
                     spill: None,
                 }
             };
-            let Some(queue) = &turn_tools else {
+            let Some(slot) = &owner else {
                 return Box::pin(call);
+            };
+            // An old rx4 task can start after the next prompt has installed its
+            // sender. Snapshot first, then check the task's own turn token.
+            let queue = slot.lock().clone();
+            let Some(queue) = queue.filter(|_| !ctx.cancellation.is_canceled()) else {
+                return Box::pin(async { rx4::ToolResult::err("", "turn cancelled") });
             };
 
             // rx4 0.7.5 can detach its batch tasks. Let them wait for replies,
@@ -1067,6 +1096,7 @@ fn model_registry_for(provider: &dyn UnthinkclawProvider, model: &str) -> rx4::M
 pub struct RotaryAgentBridge {
     agent: rx4::Agent,
     hook_ctx: ToolHookContext,
+    tool_slot: Arc<ToolSlot>,
     trajectory_recorders: Vec<Arc<std::sync::Mutex<Rx4TrajectoryRecorder>>>,
     /// Conversation messages maintained in rx4 format (per-session)
     messages: Vec<Message>,
@@ -1126,12 +1156,19 @@ impl RotaryAgentBridge {
 
         // Register apollo's tools into rx4's tool registry
         let mut tool_registry = rx4::ToolRegistry::new();
-        register_apollo_tools(&mut tool_registry, &config.tools, &config.hook_ctx);
+        let tool_slot = Arc::new(ToolSlot::default());
+        register_tools_with_owner(
+            &mut tool_registry,
+            &config.tools,
+            &config.hook_ctx,
+            Some(&tool_slot),
+        );
         agent.tools = Arc::new(tool_registry);
 
         Self {
             agent,
             hook_ctx: config.hook_ctx,
+            tool_slot,
             trajectory_recorders: Vec::new(),
             messages: Vec::new(),
             pty: Some(runtime_pty_worker(&config.tools)),
@@ -1230,6 +1267,8 @@ impl RotaryAgentBridge {
     ///
     /// Returns the final assistant response text.
     pub async fn run_prompt(&mut self, prompt: &str) -> anyhow::Result<String> {
+        use futures_util::{stream::FuturesUnordered, StreamExt};
+
         // Track the last assistant message for the return value
         let last_response = Arc::new(parking_lot::RwLock::new(String::new()));
         let last_response_clone = Arc::clone(&last_response);
@@ -1244,17 +1283,26 @@ impl RotaryAgentBridge {
             }
         });
 
-        let result = self.agent.prompt(prompt).await;
-        if matches!(result, Err(rx4::agent::AgentError::Cancelled)) {
-            // rx4 aborts sibling reads without emitting ToolExecutionEnd.
-            for recorder in &self.trajectory_recorders {
-                recorder
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .cancel_pending();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        *self.tool_slot.lock() = Some(tx);
+        let _guard = PromptGuard {
+            slot: &self.tool_slot,
+            cancellation: self.agent.cancellation_handle(),
+            recorders: &self.trajectory_recorders,
+        };
+        // Poll tools concurrently here so dropping the turn drops their futures
+        // synchronously, before autoresearch can restore its checkpoint.
+        let mut pending_tools = FuturesUnordered::new();
+        let prompt = self.agent.prompt(prompt);
+        tokio::pin!(prompt);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut prompt => break result?,
+                Some(call) = rx.recv() => pending_tools.push(call),
+                Some(()) = pending_tools.next() => {}
             }
         }
-        result?;
 
         let response = last_response.read().clone();
         Ok(response)
@@ -1283,7 +1331,7 @@ impl RotaryAgentBridge {
     /// Register additional tools at runtime.
     pub fn register_tools(&mut self, tools: &[Arc<dyn UnthinkclawTool>]) {
         if let Some(registry) = Arc::get_mut(&mut self.agent.tools) {
-            register_apollo_tools(registry, tools, &self.hook_ctx);
+            register_tools_with_owner(registry, tools, &self.hook_ctx, Some(&self.tool_slot));
         } else {
             tracing::warn!("cannot register rx4 tools while the registry is shared");
         }

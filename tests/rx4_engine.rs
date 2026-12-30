@@ -1271,6 +1271,46 @@ async fn timing_out_a_turn_stops_the_tool_without_recording() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn timing_out_a_direct_bridge_prompt_stops_the_tool_before_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hello.txt");
+    let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let delay = Duration::from_secs(60);
+    let provider = Arc::new(ToolThenTextProvider::new());
+    let mut bridge = rotary_bridge_for_tools(
+        provider.clone(),
+        vec![Arc::new(DelayedTool {
+            name: "probe",
+            delay,
+            starts,
+            write_to: Some(path.clone()),
+        })],
+    );
+    let mut turn = Box::pin(bridge.run_prompt("write hello.txt"));
+    let (_, mut finished) = tokio::select! {
+        start = started.recv() => start.unwrap(),
+        result = &mut turn => panic!("prompt ended before the tool started: {result:?}"),
+    };
+    assert!(tokio::time::timeout(Duration::from_millis(10), turn)
+        .await
+        .is_err());
+    assert_eq!(
+        finished.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
+    tokio::fs::write(&path, "checkpoint").await.unwrap();
+    assert_eq!(bridge.run_prompt("resume").await.unwrap(), FINAL_REPLY);
+    tokio::time::sleep(delay + Duration::from_secs(1)).await;
+    assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "checkpoint");
+
+    // A new tool call on the same bridge must use a fresh prompt queue.
+    provider.calls.store(0, Ordering::SeqCst);
+    assert_eq!(bridge.run_prompt("write again").await.unwrap(), FINAL_REPLY);
+    let (_, finished) = started.try_recv().expect("new prompt did not run the tool");
+    finished.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn timing_out_a_turn_preserves_the_interrupted_tool_on_the_chat() {
     let trajectory = time_out_delayed_write(true).await.unwrap();
     assert_eq!(trajectory.iterations, 1);
