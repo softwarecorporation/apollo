@@ -306,19 +306,28 @@ mod tests {
 
         tracker
             .record(
-                "claude-opus-4-6",
+                "gpt-4-turbo",
                 TokenUsage {
-                    input_tokens: 100,
-                    output_tokens: 50,
-                    total_tokens: 150,
+                    input_tokens: 250_000,
+                    output_tokens: 1_250_000,
+                    total_tokens: 1_500_000,
                 },
             )
             .await
             .unwrap();
 
+        let history = tracker.history(1).await;
+        assert_eq!(history.len(), 1);
+        let record = &history[0];
+        assert_eq!(record.model, "gpt-4-turbo");
+        assert_eq!(record.input_tokens, 250_000);
+        assert_eq!(record.output_tokens, 1_250_000);
+        assert_eq!(record.cost_usd, 40.0);
+        assert!(record.pricing_known);
+
         let summary = tracker.summary().await;
         assert_eq!(summary.call_count, 1);
-        assert!(summary.total_cost > 0.0);
+        assert_eq!(summary.total_cost, 40.0);
     }
 
     #[tokio::test]
@@ -335,6 +344,15 @@ mod tests {
             )
             .await
             .unwrap();
+
+        let history = tracker.history(1).await;
+        assert_eq!(history.len(), 1);
+        let record = &history[0];
+        assert_eq!(record.model, "future-model");
+        assert_eq!(record.input_tokens, 100);
+        assert_eq!(record.output_tokens, 50);
+        assert_eq!(record.cost_usd, 0.0);
+        assert!(!record.pricing_known);
 
         let summary = tracker.summary().await;
         assert_eq!(summary.unpriced_call_count, 1);
