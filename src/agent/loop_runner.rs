@@ -873,6 +873,7 @@ impl AgentRunner {
         chat_id: &str,
     ) -> anyhow::Result<String> {
         use crate::agent::rotary_bridge::{RotaryAgentBridge, RotaryBridgeConfig};
+        use futures_util::{stream::FuturesUnordered, StreamExt};
 
         // rx4 takes the system prompt out of band, so collapse apollo's system
         // messages (base prompt, mode injection, skills, group memory) into one.
@@ -926,6 +927,7 @@ impl AgentRunner {
         model_info.supports_reasoning_effort = effort.is_some();
         let model_registry = rx4::ModelRegistry::from_models([model_info]);
 
+        let (tool_tx, mut tool_rx) = mpsc::unbounded_channel();
         let mut bridge = RotaryAgentBridge::new_with_model_registry(
             RotaryBridgeConfig {
                 provider: Arc::clone(&self.provider),
@@ -941,6 +943,7 @@ impl AgentRunner {
                     self.hooks.read().unwrap_or_else(|e| e.into_inner()).clone(),
                     Some(Arc::clone(&self.plugin_registry)),
                 )
+                .with_turn_tools(tool_tx)
                 .with_hook_manager(Arc::clone(&self.hook_manager))
                 .with_stream(self.stream_sink()),
                 reasoning_effort: effort.map(str::to_string),
@@ -969,13 +972,21 @@ impl AgentRunner {
         let prompt_fut = bridge.run_prompt_with_history(&prompt.content, &history);
         tokio::pin!(prompt_fut);
 
+        // Poll tools concurrently here so dropping the turn drops their futures
+        // synchronously, before autoresearch can restore its checkpoint.
+        let mut pending_tools = FuturesUnordered::new();
+        let steering_period = std::time::Duration::from_millis(100);
+        let mut next_steer = tokio::time::Instant::now() + steering_period;
         loop {
             tokio::select! {
                 biased;
                 result = &mut prompt_fut => {
                     return result;
                 }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                Some(call) = tool_rx.recv() => pending_tools.push(call),
+                Some(()) = pending_tools.next() => {}
+                _ = tokio::time::sleep_until(next_steer) => {
+                    next_steer = tokio::time::Instant::now() + steering_period;
                     let mut queue = steering_queue.lock().unwrap_or_else(|e| e.into_inner());
                     if !queue.is_empty() {
                         for steer_msg in queue.drain(..) {

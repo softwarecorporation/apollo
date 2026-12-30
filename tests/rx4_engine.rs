@@ -1151,6 +1151,7 @@ struct DelayedTool {
     name: &'static str,
     delay: Duration,
     starts: tokio::sync::mpsc::UnboundedSender<ToolStarted>,
+    write_to: Option<PathBuf>,
 }
 
 #[async_trait]
@@ -1171,25 +1172,33 @@ impl Tool for DelayedTool {
         let (finish, finished) = tokio::sync::oneshot::channel();
         self.starts.send((self.name, finished)).unwrap();
         tokio::time::sleep(self.delay).await;
+        if let Some(path) = &self.write_to {
+            tokio::fs::write(path, "late write").await?;
+        }
         finish.send(()).unwrap();
         Ok(ToolResult::success(format!("{} complete", self.name)))
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn timing_out_a_turn_preserves_the_interrupted_tool_on_the_chat() {
+async fn time_out_delayed_write(
+    trajectory_enabled: bool,
+) -> Option<apollo::trajectory::Trajectory> {
     let h = harness().await;
-    let runner = h.runner.with_memory_enabled(false);
+    let path = h._dir.path().join("hello.txt");
+    let mut runner = h.runner.with_memory_enabled(false);
+    runner.agent_config.trajectory_enabled = trajectory_enabled;
     let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let delay = Duration::from_secs(60);
     *runner.tools.write().await = vec![Arc::new(DelayedTool {
         name: "probe",
-        delay: Duration::from_secs(60),
+        delay,
         starts,
+        write_to: Some(path.clone()),
     })];
     let msg = message("timed-out", "read hello.txt");
     let channel = NullChannel::new("test");
     let mut turn = Box::pin(runner.handle_message(&msg, &channel));
-    let (name, _finished) = tokio::select! {
+    let (name, mut finished) = tokio::select! {
         start = started.recv() => start.unwrap(),
         result = &mut turn => panic!("turn ended before the tool started: {result:?}"),
     };
@@ -1198,7 +1207,27 @@ async fn timing_out_a_turn_preserves_the_interrupted_tool_on_the_chat() {
         .await
         .is_err());
 
-    let trajectory = runner.get_trajectory(&msg.chat_id).await.unwrap();
+    // Autoresearch can restore the checkpoint immediately, before another task runs.
+    let at_timeout = finished.try_recv();
+    tokio::fs::write(&path, "checkpoint").await.unwrap();
+    tokio::time::sleep(delay + Duration::from_secs(1)).await;
+    assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "checkpoint");
+    assert_eq!(
+        at_timeout,
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed),
+        "the tool future outlived the turn"
+    );
+    runner.get_trajectory(&msg.chat_id).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn timing_out_a_turn_stops_the_tool_without_recording() {
+    assert!(time_out_delayed_write(false).await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn timing_out_a_turn_preserves_the_interrupted_tool_on_the_chat() {
+    let trajectory = time_out_delayed_write(true).await.unwrap();
     assert_eq!(trajectory.iterations, 1);
     assert_eq!(trajectory.tool_calls, 1);
     assert_eq!(trajectory.steps.len(), 1);
@@ -1221,6 +1250,7 @@ fn delayed_read_batch(
                 name,
                 delay: Duration::from_millis(ms),
                 starts: starts.clone(),
+                write_to: None,
             }) as Arc<dyn Tool>
         })
         .collect();

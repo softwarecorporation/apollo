@@ -39,6 +39,9 @@ pub fn runtime_pty_worker(tools: &[Arc<dyn UnthinkclawTool>]) -> Arc<PtyWorker> 
         .unwrap_or_else(|| Arc::new(PtyWorker::new()))
 }
 
+type TurnToolQueue =
+    tokio::sync::mpsc::UnboundedSender<futures_util::future::BoxFuture<'static, ()>>;
+
 /// Everything a tool call must be wrapped in.
 ///
 /// The same sequence runs around every tool: the `BeforeToolCall` lifecycle
@@ -52,6 +55,7 @@ pub struct ToolHookContext {
     plugins: Option<Arc<tokio::sync::RwLock<PluginRegistry>>>,
     hook_manager: Option<Arc<HookManager>>,
     stream: Option<AgentStreamTx>,
+    turn_tools: Option<TurnToolQueue>,
 }
 
 impl ToolHookContext {
@@ -64,7 +68,13 @@ impl ToolHookContext {
             plugins,
             hook_manager: None,
             stream: None,
+            turn_tools: None,
         }
+    }
+
+    pub(super) fn with_turn_tools(mut self, queue: TurnToolQueue) -> Self {
+        self.turn_tools = Some(queue);
+        self
     }
 
     /// Attach the lifecycle hook manager, so plugins observing tool calls see
@@ -951,13 +961,14 @@ pub fn register_apollo_tools(
         let parameters_json = serde_json::to_string(&spec.parameters).unwrap_or_default();
 
         let tool_clone = Arc::clone(tool);
-        let hook_ctx = hook_ctx.clone();
+        let mut hook_ctx = hook_ctx.clone();
+        let turn_tools = hook_ctx.turn_tools.take();
         let tool_name = name.clone();
         let execute: ToolExecuteBox = Box::new(move |_ctx, args| {
             let tool = Arc::clone(&tool_clone);
             let hook_ctx = hook_ctx.clone();
             let tool_name = tool_name.clone();
-            Box::pin(async move {
+            let call = async move {
                 let result =
                     execute_tool_with_hooks(&hook_ctx, &tool_name, &args, Some(&tool)).await;
 
@@ -968,6 +979,25 @@ pub fn register_apollo_tools(
                     error_kind: None,
                     spill: None,
                 }
+            };
+            let Some(queue) = &turn_tools else {
+                return Box::pin(call);
+            };
+
+            // rx4 0.7.5 can detach its batch tasks. Let them wait for replies,
+            // never own the work. An explicit rx4 abort closes the reply early.
+            let (mut reply, result) = tokio::sync::oneshot::channel();
+            let _ = queue.send(Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    _ = reply.closed() => {}
+                    output = call => { let _ = reply.send(output); }
+                }
+            }));
+            Box::pin(async move {
+                result
+                    .await
+                    .unwrap_or_else(|_| rx4::ToolResult::err("", "turn cancelled"))
             })
         });
 
