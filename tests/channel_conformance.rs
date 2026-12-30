@@ -1090,24 +1090,27 @@ async fn msteams_conformance() {
 
 // ───────────────────────── discord gateway ─────────────────────────
 
-/// A mock Discord gateway: HELLO, then a MESSAGE_CREATE once the client
+/// A mock Discord gateway: HELLO, then the supplied frames once the client
 /// identifies. Asserts the client really identifies rather than assuming it.
 #[cfg(feature = "channel-discord")]
-async fn mock_gateway(dispatch: serde_json::Value) -> (String, Arc<Mutex<Vec<String>>>) {
+async fn mock_gateway(
+    heartbeat_ms: u64,
+    connections: Vec<Vec<serde_json::Value>>,
+) -> (String, Receiver<serde_json::Value>) {
     use axum::extract::ws::{Message, WebSocketUpgrade};
 
-    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&seen);
+    let (recorded, seen) = tokio::sync::mpsc::channel(8);
+    let connections = Arc::new(Mutex::new(connections.into_iter()));
 
     let app = axum::Router::new().route(
         "/",
         axum::routing::any(move |ws: WebSocketUpgrade| {
-            let recorded = Arc::clone(&recorded);
-            let dispatch = dispatch.clone();
+            let recorded = recorded.clone();
+            let dispatch = connections.lock().unwrap().next().unwrap_or_default();
             async move {
                 ws.on_upgrade(move |mut socket| async move {
                     let hello = serde_json::json!({
-                        "op": 10, "d": {"heartbeat_interval": 45000}
+                        "op": 10, "d": {"heartbeat_interval": heartbeat_ms}
                     });
                     if socket
                         .send(Message::Text(hello.to_string().into()))
@@ -1118,14 +1121,21 @@ async fn mock_gateway(dispatch: serde_json::Value) -> (String, Arc<Mutex<Vec<Str
                     }
                     while let Some(Ok(msg)) = socket.recv().await {
                         if let Message::Text(text) = msg {
-                            let is_identify = serde_json::from_str::<serde_json::Value>(&text)
-                                .map(|v| v["op"].as_u64() == Some(2))
-                                .unwrap_or(false);
-                            recorded.lock().unwrap().push(text.to_string());
+                            let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                            let is_identify = frame["op"] == 2;
+                            if recorded.send(frame).await.is_err() {
+                                return;
+                            }
                             if is_identify {
-                                let _ = socket
-                                    .send(Message::Text(dispatch.to_string().into()))
-                                    .await;
+                                for event in &dispatch {
+                                    if socket
+                                        .send(Message::Text(event.to_string().into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1147,13 +1157,16 @@ async fn mock_gateway(dispatch: serde_json::Value) -> (String, Arc<Mutex<Vec<Str
 async fn discord_gateway_receives_and_identifies() {
     use apollo::channels::discord::{DiscordChannel, Transport};
 
-    let (url, seen) = mock_gateway(serde_json::json!({
-        "op": 0, "s": 1, "t": "MESSAGE_CREATE",
-        "d": {
-            "id": "10", "channel_id": "C1", "content": "hello from gateway",
-            "author": {"id": "u1", "username": "u"}
-        }
-    }))
+    let (url, mut seen) = mock_gateway(
+        45_000,
+        vec![vec![serde_json::json!({
+            "op": 0, "s": 1, "t": "MESSAGE_CREATE",
+            "d": {
+                "id": "10", "channel_id": "C1", "content": "hello from gateway",
+                "author": {"id": "u1", "username": "u"}
+            }
+        })]],
+    )
     .await;
 
     let mut channel = DiscordChannel::new("tok".to_string(), "C1".to_string())
@@ -1168,13 +1181,8 @@ async fn discord_gateway_receives_and_identifies() {
 
     // The IDENTIFY has to carry the token and the privileged content intent,
     // or a real gateway either rejects it or delivers empty messages.
-    let identify: serde_json::Value = seen
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|t| serde_json::from_str::<serde_json::Value>(t).ok())
-        .find(|v| v["op"].as_u64() == Some(2))
-        .expect("client never sent IDENTIFY");
+    let identify = seen.recv().await.expect("client never sent IDENTIFY");
+    assert_eq!(identify["op"], 2);
     assert_eq!(identify["d"]["token"].as_str(), Some("tok"));
     let intents = identify["d"]["intents"].as_u64().unwrap();
     assert_eq!(
@@ -1184,6 +1192,69 @@ async fn discord_gateway_receives_and_identifies() {
     );
 
     channel.stop().await.unwrap();
+}
+
+#[cfg(feature = "channel-discord")]
+fn gateway_message(id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "op": 0, "s": id, "t": "MESSAGE_CREATE",
+        "d": {"id": id.to_string(), "channel_id": "C1", "content": "hello", "author": {"id": "u"}}
+    })
+}
+
+#[cfg(feature = "channel-discord")]
+#[tokio::test]
+async fn discord_gateway_keeps_heartbeating_with_both_queues_full() {
+    use apollo::channels::discord_gateway;
+
+    // No opcode 1: only the periodic timer can send these heartbeats.
+    let burst = (1..=4).map(gateway_message).collect();
+    let (url, mut seen) = mock_gateway(1_000, vec![burst]).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    discord_gateway::spawn("tok".into(), url, tx);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        assert_eq!(seen.recv().await.unwrap()["op"], 2);
+        for _ in 0..2 {
+            assert_eq!(
+                seen.recv().await.unwrap(),
+                serde_json::json!({"op": 1, "d": 4})
+            );
+        }
+        for id in 1..=4 {
+            assert_eq!(rx.recv().await.unwrap().id, id.to_string());
+        }
+    })
+    .await
+    .expect("periodic heartbeat or queued delivery stalled");
+}
+
+#[cfg(feature = "channel-discord")]
+#[tokio::test]
+async fn discord_gateway_answers_heartbeat_then_drains_before_reconnecting() {
+    use apollo::channels::discord_gateway;
+
+    let mut frames: Vec<_> = (1..=6).map(gateway_message).collect();
+    frames.push(serde_json::json!({"op": 1}));
+    frames.push(serde_json::json!({"op": 7}));
+    let (url, mut seen) = mock_gateway(45_000, vec![frames, vec![gateway_message(42)]]).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    discord_gateway::spawn("tok".into(), url, tx);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        assert_eq!(seen.recv().await.unwrap()["op"], 2);
+        assert_eq!(
+            seen.recv().await.unwrap(),
+            serde_json::json!({"op": 1, "d": 6})
+        );
+        for id in 1..=6 {
+            assert_eq!(rx.recv().await.unwrap().id, id.to_string());
+        }
+        assert_eq!(seen.recv().await.unwrap()["op"], 2);
+        assert_eq!(rx.recv().await.unwrap().id, "42");
+    })
+    .await
+    .expect("gateway stalled under backpressure or failed to reconnect");
 }
 
 // ───────────────────────── media uploads ─────────────────────────

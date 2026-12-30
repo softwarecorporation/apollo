@@ -12,13 +12,13 @@
 //! That is a real limitation, not an oversight; RESUME needs session state and
 //! a separate resume URL, and is worth adding when someone needs it.
 
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::sync::mpsc;
+use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::traits::IncomingMessage;
@@ -38,9 +38,10 @@ pub const DEFAULT_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=j
 pub fn spawn(token: String, gateway_url: String, tx: mpsc::Sender<IncomingMessage>) {
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(1);
+        let mut pending = VecDeque::new();
         loop {
             tokio::select! {
-                res = run_once(&token, &gateway_url, &tx) => match res {
+                res = run_once(&token, &gateway_url, &tx, &mut pending) => match res {
                     Ok(()) => {
                         // Clean close — reconnect promptly.
                         backoff = Duration::from_secs(1);
@@ -53,7 +54,16 @@ pub fn spawn(token: String, gateway_url: String, tx: mpsc::Sender<IncomingMessag
                     return;
                 }
             }
-            tokio::time::sleep(backoff).await;
+            // Reconnecting must not discard or overtake an accepted dispatch.
+            while let Some(message) = pending.pop_front() {
+                if tx.send(message).await.is_err() {
+                    return;
+                }
+            }
+            tokio::select! {
+                _ = time::sleep(backoff) => {}
+                _ = tx.closed() => return,
+            }
             backoff = (backoff * 2).min(Duration::from_secs(60));
         }
     });
@@ -63,23 +73,37 @@ async fn run_once(
     token: &str,
     gateway_url: &str,
     tx: &mpsc::Sender<IncomingMessage>,
+    pending: &mut VecDeque<IncomingMessage>,
 ) -> anyhow::Result<()> {
-    let (stream, _) = tokio_tungstenite::connect_async(gateway_url).await?;
-    let (sink, mut source) = stream.split();
-    let sink = Arc::new(tokio::sync::Mutex::new(sink));
-    let seq = Arc::new(AtomicI64::new(-1));
-    let mut heartbeat: Option<tokio::task::JoinHandle<()>> = None;
+    let (mut stream, _) = tokio_tungstenite::connect_async(gateway_url).await?;
+    let mut seq = None;
+    let mut timer: Option<time::Interval> = None;
 
-    // Whatever ends this connection, the heartbeat task must not outlive it.
-    let result = loop {
-        let Some(frame) = source.next().await else {
-            break Ok(());
+    // The timer belongs to this connection. Keep heartbeating even when both
+    // queues are full, but stop reading rather than queueing unbounded sends.
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = async {
+                if let Some(timer) = &mut timer {
+                    timer.tick().await;
+                }
+            }, if timer.is_some() => {
+                stream.send(heartbeat(seq)).await?;
+                continue;
+            }
+            permit = tx.reserve(), if !pending.is_empty() => {
+                let Ok(permit) = permit else { return Ok(()) };
+                if let Some(message) = pending.pop_front() {
+                    permit.send(message);
+                }
+                continue;
+            }
+            frame = stream.next(), if pending.len() < tx.max_capacity() => frame,
         };
-        let frame = frame?;
-        let text = match frame {
-            WsMessage::Text(t) => t.to_string(),
-            WsMessage::Binary(_) => continue,
-            WsMessage::Close(_) => break Ok(()),
+        let text = match frame.transpose()? {
+            Some(WsMessage::Text(t)) => t,
+            Some(WsMessage::Close(_)) | None => return Ok(()),
             _ => continue,
         };
         let Ok(payload) = serde_json::from_str::<Value>(&text) else {
@@ -87,18 +111,17 @@ async fn run_once(
         };
 
         if let Some(s) = payload["s"].as_i64() {
-            seq.store(s, Ordering::SeqCst);
+            seq = Some(s);
         }
 
         match payload["op"].as_u64() {
             // HELLO — start heartbeating, then identify.
             Some(10) => {
                 let interval = payload["d"]["heartbeat_interval"].as_u64().unwrap_or(41250);
-                heartbeat = Some(spawn_heartbeat(
-                    Arc::clone(&sink),
-                    Arc::clone(&seq),
-                    interval,
-                ));
+                let period = Duration::from_millis(interval.max(1000));
+                let mut ticks = time::interval_at(Instant::now() + period, period);
+                ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                timer = Some(ticks);
                 let identify = serde_json::json!({
                     "op": 2,
                     "d": {
@@ -111,73 +134,28 @@ async fn run_once(
                         }
                     }
                 });
-                sink.lock()
-                    .await
-                    .send(WsMessage::text(identify.to_string()))
-                    .await?;
+                stream.send(WsMessage::text(identify.to_string())).await?;
             }
             // Server asked for a heartbeat right now.
             Some(1) => {
-                send_heartbeat(&sink, &seq).await?;
+                stream.send(heartbeat(seq)).await?;
             }
             // Reconnect / invalid session — drop and start over.
-            Some(7) | Some(9) => break Ok(()),
+            Some(7) | Some(9) => return Ok(()),
             // Dispatch. Only MESSAGE_CREATE is acted on; the rest of the
             // event stream is deliberately ignored.
             Some(0) if payload["t"].as_str() == Some("MESSAGE_CREATE") => {
                 if let Some(incoming) = parse_message_create(&payload["d"]) {
-                    if tx.send(incoming).await.is_err() {
-                        break Ok(());
-                    }
+                    pending.push_back(incoming);
                 }
             }
             _ => {}
         }
-    };
-
-    if let Some(handle) = heartbeat {
-        handle.abort();
     }
-    result
 }
 
-type Sink = futures_util::stream::SplitSink<
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-    WsMessage,
->;
-
-fn spawn_heartbeat(
-    sink: Arc<tokio::sync::Mutex<Sink>>,
-    seq: Arc<AtomicI64>,
-    interval_ms: u64,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let period = Duration::from_millis(interval_ms.max(1000));
-        loop {
-            tokio::time::sleep(period).await;
-            if send_heartbeat(&sink, &seq).await.is_err() {
-                return;
-            }
-        }
-    })
-}
-
-async fn send_heartbeat(
-    sink: &Arc<tokio::sync::Mutex<Sink>>,
-    seq: &Arc<AtomicI64>,
-) -> anyhow::Result<()> {
-    let s = seq.load(Ordering::SeqCst);
-    let d = if s < 0 {
-        Value::Null
-    } else {
-        serde_json::json!(s)
-    };
-    let beat = serde_json::json!({ "op": 1, "d": d });
-    sink.lock()
-        .await
-        .send(WsMessage::text(beat.to_string()))
-        .await?;
-    Ok(())
+fn heartbeat(seq: Option<i64>) -> WsMessage {
+    WsMessage::text(serde_json::json!({ "op": 1, "d": seq }).to_string())
 }
 
 /// A MESSAGE_CREATE payload → apollo message, or `None` for anything the agent

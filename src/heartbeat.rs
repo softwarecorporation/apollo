@@ -53,7 +53,7 @@ pub fn start_heartbeat(
 
             // Read HEARTBEAT.md
             let heartbeat_path = config.workspace.join("HEARTBEAT.md");
-            let content = match std::fs::read_to_string(&heartbeat_path) {
+            let content = match tokio::fs::read_to_string(&heartbeat_path).await {
                 Ok(c) => c,
                 Err(_) => continue, // No file = skip
             };
@@ -99,7 +99,7 @@ pub fn start_heartbeat(
                 break;
             }
 
-            update_heartbeat_state(&config.workspace);
+            update_heartbeat_state(&config.workspace).await;
         }
     })
 }
@@ -114,10 +114,10 @@ pub(crate) fn is_quiet_hour(hour: u32, start: u32, end: u32) -> bool {
     }
 }
 
-fn update_heartbeat_state(workspace: &Path) {
+async fn update_heartbeat_state(workspace: &Path) {
     let state_path = workspace.join("memory/heartbeat-state.json");
     if let Some(parent) = state_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = tokio::fs::create_dir_all(parent).await;
     }
 
     let now = chrono::Utc::now().timestamp();
@@ -128,10 +128,11 @@ fn update_heartbeat_state(workspace: &Path) {
         }
     });
 
-    let _ = std::fs::write(
+    let _ = tokio::fs::write(
         &state_path,
         serde_json::to_string_pretty(&state).unwrap_or_default(),
-    );
+    )
+    .await;
 }
 
 use chrono::Timelike;
@@ -202,13 +203,15 @@ mod tests {
         assert!(msg.text.contains("HEARTBEAT_OK"));
         assert_eq!(msg.chat_id, "test_chat");
 
+        // Finish the state update, then stop on the next send to the closed channel.
+        rx.close();
+        handle.await.unwrap();
+
         // Verify state file is updated
         let state_path = dir.path().join("memory/heartbeat-state.json");
         assert!(state_path.exists());
         let state = std::fs::read_to_string(state_path).unwrap();
         assert!(state.contains("lastHeartbeat"));
-
-        handle.abort();
     }
 
     #[tokio::test]
@@ -324,20 +327,22 @@ mod tests {
         let msg = rx.recv().await.expect("Should receive a message");
         assert!(msg.text.contains("Task 1\nTask 2"));
 
+        // Finish the state update, then stop on the next send to the closed channel.
+        rx.close();
+        handle.await.unwrap();
+
         let state_path = dir.path().join("memory/heartbeat-state.json");
         assert!(state_path.exists());
 
         let state_str = std::fs::read_to_string(&state_path).unwrap();
         let state: serde_json::Value = serde_json::from_str(&state_str).unwrap();
         assert!(state.get("lastHeartbeat").is_some());
-
-        handle.abort();
     }
 
-    #[test]
-    fn test_update_heartbeat_state() {
+    #[tokio::test]
+    async fn test_update_heartbeat_state() {
         let dir = tempdir().unwrap();
-        update_heartbeat_state(dir.path());
+        update_heartbeat_state(dir.path()).await;
 
         let state_path = dir.path().join("memory/heartbeat-state.json");
         assert!(state_path.exists());

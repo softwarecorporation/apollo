@@ -1693,10 +1693,14 @@ async fn main() -> anyhow::Result<()> {
             )
             .await?;
             let agent_workspace = checkout.workspace().to_path_buf();
-            let mut autonomous_loop = AutonomousLoop::new(autonomous_config, checkout);
-            if start {
-                autonomous_loop.start_fresh();
-            }
+            let autonomous_loop = tokio::task::spawn_blocking(move || {
+                let mut controller = AutonomousLoop::new(autonomous_config, checkout);
+                if start {
+                    controller.start_fresh();
+                }
+                controller
+            })
+            .await?;
 
             println!(
                 "apollo v{} — autonomous mode (interval={}s)",
