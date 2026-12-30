@@ -16,6 +16,7 @@ use tokio::sync::RwLock;
 
 use crate::agent::hooks::ToolHook;
 use crate::agent::mode::{AgentMode, NullChannel};
+use crate::agent::rotary_bridge::{apply_recorded_steps, Rx4TrajectoryRecorder};
 use crate::agent::stream::{emit, AgentStreamEvent};
 use crate::channels::{Channel, Delivery, IncomingMessage, OutgoingMessage};
 use crate::cost::CostTracker;
@@ -52,7 +53,7 @@ pub struct AgentRunner {
     /// Plugin registry for lifecycle events
     plugin_registry: Arc<RwLock<PluginRegistry>>,
     /// Current trajectory being recorded (per chat)
-    trajectories: Arc<RwLock<HashMap<String, Trajectory>>>,
+    trajectories: parking_lot::RwLock<HashMap<String, Trajectory>>,
     /// Whether this runner may read or persist conversational memory.
     memory_enabled: bool,
     memory_ideas: crate::config::MemoryIdeasConfig,
@@ -66,6 +67,25 @@ pub struct AgentRunner {
     /// `policy.trusted_skill_dirs`. Off unless explicitly configured.
     skill_allow_shell: bool,
     trusted_skill_dirs: Vec<PathBuf>,
+}
+
+// A wall-clock timeout drops the prompt without returning a cancellation error.
+// Drain on both exits, without an await between taking and applying the steps.
+struct TurnRecording<'a> {
+    runner: &'a AgentRunner,
+    chat_id: &'a str,
+    recorder: Arc<std::sync::Mutex<Rx4TrajectoryRecorder>>,
+}
+
+impl Drop for TurnRecording<'_> {
+    fn drop(&mut self) {
+        let mut recorded =
+            std::mem::take(&mut *self.recorder.lock().unwrap_or_else(|e| e.into_inner()));
+        recorded.cancel_pending();
+        if let Some(trajectory) = self.runner.trajectories.write().get_mut(self.chat_id) {
+            apply_recorded_steps(trajectory, &mut recorded);
+        }
+    }
 }
 
 impl AgentRunner {
@@ -98,7 +118,7 @@ impl AgentRunner {
             stream_sink: Arc::new(std::sync::RwLock::new(None)),
             hook_manager: Arc::new(HookManager::new()),
             plugin_registry: Arc::new(RwLock::new(PluginRegistry::new())),
-            trajectories: Arc::new(RwLock::new(HashMap::new())),
+            trajectories: parking_lot::RwLock::default(),
             memory_enabled: true,
             memory_ideas: crate::config::MemoryIdeasConfig::default(),
             group_chat: crate::config::GroupChatConfig::default(),
@@ -638,7 +658,7 @@ impl AgentRunner {
 
         // Initialize per-chat trajectory
         if self.agent_config.trajectory_enabled {
-            let mut trajs = self.trajectories.write().await;
+            let mut trajs = self.trajectories.write();
             if !trajs.contains_key(&msg.chat_id) {
                 let t = Trajectory::new(
                     format!("traj_{}", chrono::Utc::now().timestamp()),
@@ -850,9 +870,7 @@ impl AgentRunner {
         effort: Option<&str>,
         chat_id: &str,
     ) -> anyhow::Result<String> {
-        use crate::agent::rotary_bridge::{
-            RotaryAgentBridge, RotaryBridgeConfig, Rx4TrajectoryRecorder,
-        };
+        use crate::agent::rotary_bridge::{RotaryAgentBridge, RotaryBridgeConfig};
 
         // rx4 takes the system prompt out of band, so collapse apollo's system
         // messages (base prompt, mode injection, skills, group memory) into one.
@@ -929,28 +947,36 @@ impl AgentRunner {
         )
         .with_pty_worker(crate::agent::rotary_bridge::runtime_pty_worker(tools));
 
+        let _recording = self.agent_config.trajectory_enabled.then(|| {
+            let recorder = Arc::new(std::sync::Mutex::new(Rx4TrajectoryRecorder::default()));
+            bridge.subscribe_trajectory(Arc::clone(&recorder));
+            TurnRecording {
+                runner: self,
+                chat_id,
+                recorder,
+            }
+        });
+
         // ── Steering queue ──
         // rx4's `messages_handle()` exposes the shared message buffer the tool
         // loop reads at the top of every iteration, so a message pushed here
         // while `prompt()` is running is visible to the next tool cycle. This
         // mirrors the legacy loop's per-round steering drain.
-        let recorder = Arc::new(std::sync::Mutex::new(Rx4TrajectoryRecorder::default()));
-        if self.agent_config.trajectory_enabled {
-            bridge.subscribe_trajectory(Arc::clone(&recorder));
-        }
-
         let messages_handle = bridge.messages_handle();
         let steering_queue = Arc::clone(&self.steering_queue);
         let prompt_fut = bridge.run_prompt_with_history(&prompt.content, &history);
         tokio::pin!(prompt_fut);
 
-        let outcome = loop {
+        let steering_period = std::time::Duration::from_millis(100);
+        let mut next_steer = tokio::time::Instant::now() + steering_period;
+        loop {
             tokio::select! {
                 biased;
                 result = &mut prompt_fut => {
-                    break result;
+                    return result;
                 }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                _ = tokio::time::sleep_until(next_steer) => {
+                    next_steer = tokio::time::Instant::now() + steering_period;
                     let mut queue = steering_queue.lock().unwrap_or_else(|e| e.into_inner());
                     if !queue.is_empty() {
                         for steer_msg in queue.drain(..) {
@@ -968,20 +994,7 @@ impl AgentRunner {
                     }
                 }
             }
-        };
-
-        if self.agent_config.trajectory_enabled {
-            let (steps, iterations) = recorder
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take_steps();
-            let mut trajs = self.trajectories.write().await;
-            if let Some(trajectory) = trajs.get_mut(chat_id) {
-                trajectory.absorb_recorded_steps(steps, iterations);
-            }
         }
-
-        outcome
     }
 
     /// Finish execution — persist, emit events, finalize draft
@@ -997,11 +1010,10 @@ impl AgentRunner {
 
         // Mark trajectory as successful, record final response
         {
-            let mut trajs = self.trajectories.write().await;
+            let mut trajs = self.trajectories.write();
             if let Some(t) = trajs.get_mut(&msg.chat_id) {
                 t.success = true;
                 t.record_response(text.to_string());
-                t.iterations = t.tool_calls; // Approximate iterations as tool calls
             }
         }
 
@@ -1160,13 +1172,13 @@ impl AgentRunner {
 
     /// Get trajectory for a chat (for export)
     pub async fn get_trajectory(&self, chat_id: &str) -> Option<Trajectory> {
-        let trajs = self.trajectories.read().await;
+        let trajs = self.trajectories.read();
         trajs.get(chat_id).cloned()
     }
 
     /// Get all trajectories
     pub async fn get_all_trajectories(&self) -> Vec<Trajectory> {
-        let trajs = self.trajectories.read().await;
+        let trajs = self.trajectories.read();
         trajs.values().cloned().collect()
     }
 

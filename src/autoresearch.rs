@@ -1227,46 +1227,22 @@ fn is_budget_error(error: &anyhow::Error) -> bool {
     error.to_string().contains(WALL_CLOCK_BUDGET_EXHAUSTED)
 }
 
-fn configure_process_group(command: &mut tokio::process::Command) {
-    #[cfg(unix)]
-    {
-        // A separate process group lets timeout cleanup terminate descendants
-        // spawned by `sh -c`, such as cargo/compiler children.
-        command.process_group(0);
-    }
-}
-
-fn terminate_process_group(pid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        // SAFETY: pid is the process-group leader created by this command.
-        unsafe {
-            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-        }
-    }
-}
-
 async fn run_process(
     command: &mut tokio::process::Command,
     timeout: Option<Duration>,
     label: &str,
 ) -> anyhow::Result<std::process::Output> {
-    configure_process_group(command);
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let child = command
-        .kill_on_drop(true)
-        .spawn()
+    // A separate process group lets timeout cleanup terminate descendants
+    // spawned by `sh -c`, such as cargo/compiler children.
+    let (child, group) = crate::tools::child_proc::spawn_in_group(command)
         .with_context(|| format!("starting {label}"))?;
-    let pid = child.id();
     let output = if let Some(timeout) = timeout {
         match tokio::time::timeout(timeout, child.wait_with_output()).await {
             Ok(result) => result.with_context(|| format!("waiting for {label}"))?,
-            Err(_) => {
-                terminate_process_group(pid);
-                bail!("{label} timed out");
-            }
+            Err(_) => bail!("{label} timed out"),
         }
     } else {
         child
@@ -1274,6 +1250,7 @@ async fn run_process(
             .await
             .with_context(|| format!("waiting for {label}"))?
     };
+    group.disarm();
     Ok(output)
 }
 

@@ -131,7 +131,7 @@ impl Trajectory {
         for step in steps {
             self.add_step(step);
         }
-        self.iterations = self.iterations.max(iterations);
+        self.iterations += iterations;
     }
 
     /// Record the final text response for the current step (used by loop_runner).

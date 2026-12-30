@@ -20,6 +20,7 @@ pub struct PtyOutput {
 }
 
 struct PtySession {
+    group: child_proc::ProcessGroup,
     child: tokio::process::Child,
     stdin: Option<tokio::process::ChildStdin>,
     master: Option<tokio::fs::File>,
@@ -61,7 +62,7 @@ impl PtyWorker {
             .ok_or_else(|| anyhow::anyhow!("confine produced an empty runner argv"))?;
 
         let mut command = tokio::process::Command::new(program);
-        command.args(args).current_dir(cwd).kill_on_drop(true);
+        command.args(args).current_dir(cwd);
         child_proc::scrub(&mut command);
 
         let mut session = if pty {
@@ -71,9 +72,10 @@ impl PtyWorker {
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            let mut child = command.spawn()?;
+            let (mut child, group) = child_proc::spawn_in_group(&mut command)?;
             let stdin = child.stdin.take();
             PtySession {
+                group,
                 child,
                 stdin,
                 master: None,
@@ -131,15 +133,19 @@ impl PtyWorker {
             .ok_or_else(|| anyhow::anyhow!("unknown process_id {process_id}"))?;
         drop(sessions);
 
+        let finished =
+            child_proc::wait_with_timeout_and_reader(&mut session.child, timeout, session.reader)
+                .await?;
+        if finished.is_none() {
+            // Descendants can hold the slave open and keep the reader waiting.
+            session.group.terminate();
+        }
+        session.group.disarm();
         if session.master.is_some() {
             let collected = session
                 .collected
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("pty session lost its output buffer"))?;
-            let finished = child_proc::wait_with_timeout(&mut session.child, timeout).await?;
-            if let Some(handle) = session.reader.take() {
-                let _ = handle.await;
-            }
             let bytes = collected.lock().await.clone();
             let stdout = String::from_utf8_lossy(&bytes).into_owned();
             let success = match finished {
@@ -161,7 +167,7 @@ impl PtyWorker {
             });
         }
 
-        match child_proc::wait_with_timeout(&mut session.child, timeout).await? {
+        match finished {
             Some(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -191,7 +197,7 @@ fn spawn_pty(command: &mut tokio::process::Command) -> anyhow::Result<PtySession
         .stdin(std::process::Stdio::from(slave_in))
         .stdout(std::process::Stdio::from(slave_out))
         .stderr(std::process::Stdio::from(slave));
-    let child = command.spawn()?;
+    let (child, group) = child_proc::spawn_in_group(command)?;
     let collected = Arc::new(Mutex::new(Vec::new()));
     let master_read = master.try_clone()?;
     let mut reader_file = tokio::fs::File::from_std(master_read);
@@ -208,6 +214,7 @@ fn spawn_pty(command: &mut tokio::process::Command) -> anyhow::Result<PtySession
     });
     let master = tokio::fs::File::from_std(master);
     Ok(PtySession {
+        group,
         child,
         stdin: None,
         master: Some(master),
@@ -331,6 +338,58 @@ mod tests {
             output.stderr
         );
         assert_eq!(output.process_id, id);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_reader_shares_the_child_deadline() {
+        let worker = PtyWorker::new();
+        let tmp = tempfile::tempdir().unwrap();
+        // The shell exits successfully after using part of the budget. Its
+        // child holds the slave beyond one second, but not a fresh second.
+        let id = worker
+            .spawn(
+                host_runner(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "(sleep 1.3; touch late; printf tail) & sleep 0.6; printf head; exit 0".into(),
+                ]),
+                tmp.path(),
+                true,
+            )
+            .await
+            .unwrap();
+        let output = worker.wait(&id, Duration::from_secs(1)).await.unwrap();
+        assert!(
+            !output.success,
+            "PTY drain exceeded its deadline: {output:?}"
+        );
+        assert!(output.stderr.contains("timed out"), "{output:?}");
+        assert_eq!(output.stdout, "head");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!tmp.path().join("late").exists(), "descendant kept running");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_drains_output_written_after_the_shell_exits() {
+        let worker = PtyWorker::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let id = worker
+            .spawn(
+                host_runner(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "printf head; (sleep 0.1; printf tail) & exit 0".into(),
+                ]),
+                tmp.path(),
+                true,
+            )
+            .await
+            .unwrap();
+        let output = worker.wait(&id, Duration::from_secs(5)).await.unwrap();
+        assert!(output.success, "{output:?}");
+        assert_eq!(output.stdout, "headtail");
     }
 
     #[cfg(unix)]

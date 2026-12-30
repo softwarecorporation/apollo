@@ -187,15 +187,17 @@ impl Tool for ShellTool {
 
         let use_pty = args.pty.unwrap_or(false);
         if use_pty || args.stdin.is_some() {
-            let process_id = self.pty.spawn(runner, &cwd, use_pty).await?;
+            // Own this one-shot session even while writing stdin. The shared
+            // worker would retain it if the turn were dropped before wait().
+            let worker = PtyWorker::new();
+            let process_id = worker.spawn(runner, &cwd, use_pty).await?;
             if let Some(stdin) = args.stdin.as_deref() {
-                self.pty.write_stdin(&process_id, stdin.as_bytes()).await?;
+                worker.write_stdin(&process_id, stdin.as_bytes()).await?;
                 if !use_pty {
-                    self.pty.close_stdin(&process_id).await?;
+                    worker.close_stdin(&process_id).await?;
                 }
             }
-            let output = self
-                .pty
+            let output = worker
                 .wait(&process_id, Duration::from_secs(timeout))
                 .await?;
             let result = if output.stdout.is_empty() && !output.stderr.is_empty() {
@@ -229,12 +231,11 @@ impl Tool for ShellTool {
             .args(rest)
             .current_dir(&cwd)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            // A timed-out command must die with the tool call, not keep
-            // running against the workspace while the model retries.
-            .kill_on_drop(true);
+            .stderr(std::process::Stdio::piped());
         child_proc::scrub(&mut command);
-        let mut child = command.spawn()?;
+        // A timed-out command must die with the tool call, not keep
+        // running against the workspace while the model retries.
+        let (mut child, group) = child_proc::spawn_in_group(&mut command)?;
 
         let output =
             match child_proc::wait_with_timeout(&mut child, Duration::from_secs(timeout)).await? {
@@ -246,6 +247,7 @@ impl Tool for ShellTool {
                     )));
                 }
             };
+        group.disarm();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -486,6 +488,45 @@ mod tests {
             !marker.exists(),
             "the killed command must not have kept running to completion"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_exec_stops_shell_descendants() {
+        use super::*;
+
+        // The child never reads stdin, so a full pipe cancels exec during write_all.
+        let input = "x".repeat(256 * 1024);
+        for (stdin, pty) in [(None, false), (Some(&input), false), (None, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let tool = ShellTool::new(tmp.path().to_owned(), Arc::new(ExecutionPolicy::default()))
+                .with_confine(ConfinePolicy::host());
+            let args = serde_json::json!({
+                "command": "(touch started; while [ -f started ]; do sleep 0.01; done; touch late) & wait",
+                "stdin": stdin,
+                "pty": pty,
+            })
+            .to_string();
+            let mut call = Box::pin(tool.execute(&args));
+            let marker = tmp.path().join("started");
+            let started = async {
+                while !tokio::fs::try_exists(&marker).await.unwrap() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                result = &mut call => panic!("exec ended before cancellation: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(5), started) => result.unwrap(),
+            }
+            drop(call);
+            tokio::fs::remove_file(marker).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                !tmp.path().join("late").exists(),
+                "descendant survived (pty={pty}, stdin={})",
+                stdin.is_some()
+            );
+        }
     }
 
     #[tokio::test]

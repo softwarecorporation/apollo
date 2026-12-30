@@ -15,11 +15,13 @@
 //! unique features (channels, swarm, cron, heartbeat, autonomous mode,
 //! plugins, MCP) as the outer shell.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rx4::provider::{
     Message, Provider as Rx4Provider, ProviderError as Rx4ProviderError, Role, StreamEvent,
 };
+use rx4::{RecoveryAction, RecoveryKind, SpillStatus};
 
 use crate::agent::hooks::{run_post_hooks, run_pre_hooks, HookDecision, ToolHook};
 use crate::agent::stream::{emit, AgentStreamEvent, AgentStreamTx};
@@ -35,6 +37,30 @@ pub fn runtime_pty_worker(tools: &[Arc<dyn UnthinkclawTool>]) -> Arc<PtyWorker> 
         .iter()
         .find_map(|tool| tool.pty_worker())
         .unwrap_or_else(|| Arc::new(PtyWorker::new()))
+}
+
+type TurnToolQueue =
+    tokio::sync::mpsc::UnboundedSender<futures_util::future::BoxFuture<'static, ()>>;
+type ToolSlot = parking_lot::Mutex<Option<TurnToolQueue>>;
+
+struct PromptGuard<'a> {
+    slot: &'a ToolSlot,
+    cancellation: rx4::agent::CancellationHandle,
+    recorders: &'a [Arc<std::sync::Mutex<Rx4TrajectoryRecorder>>],
+}
+
+impl Drop for PromptGuard<'_> {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+        self.slot.lock().take();
+        // rx4 aborts sibling reads without emitting ToolExecutionEnd.
+        for recorder in self.recorders {
+            recorder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel_pending();
+        }
+    }
 }
 
 /// Everything a tool call must be wrapped in.
@@ -179,9 +205,11 @@ pub async fn execute_tool_with_hooks(
 
 #[derive(Debug, Default)]
 pub struct Rx4TrajectoryRecorder {
-    pending: Option<(String, String)>,
+    pending: HashMap<String, (String, String)>,
+    result_steps: HashMap<String, usize>,
     steps: Vec<TrajectoryStep>,
     iterations: usize,
+    completed_tools: usize,
 }
 
 impl Rx4TrajectoryRecorder {
@@ -189,25 +217,46 @@ impl Rx4TrajectoryRecorder {
         record_rx4_event(self, event);
     }
 
+    pub(super) fn cancel_pending(&mut self) {
+        let mut pending: Vec<_> = self.pending.keys().cloned().collect();
+        pending.sort_unstable();
+        for id in pending {
+            self.on_event(&rx4::Event::ToolExecutionEnd(rx4::ToolResult::err(
+                id,
+                "turn cancelled",
+            )));
+        }
+    }
+
     pub fn take_steps(&mut self) -> (Vec<TrajectoryStep>, usize) {
-        (std::mem::take(&mut self.steps), self.iterations)
+        self.completed_tools = 0;
+        self.result_steps.clear();
+        (
+            std::mem::take(&mut self.steps),
+            std::mem::take(&mut self.iterations),
+        )
     }
 }
 
 pub fn record_rx4_event(recorder: &mut Rx4TrajectoryRecorder, event: &rx4::Event) {
     match event {
-        rx4::Event::TurnStart { turn } => {
-            recorder.iterations = *turn;
+        rx4::Event::TurnStart { .. } => {
+            recorder.iterations += 1;
         }
         rx4::Event::ToolExecutionStart(call) => {
-            recorder.pending = Some((call.name.clone(), call.arguments.clone()));
+            recorder
+                .pending
+                .insert(call.id.clone(), (call.name.clone(), call.arguments.clone()));
         }
         rx4::Event::ToolExecutionEnd(result) => {
+            recorder.completed_tools += 1;
             let (action, action_args) = recorder
                 .pending
-                .take()
+                .remove(&result.id)
                 .unwrap_or_else(|| ("tool".to_string(), String::new()));
-            let spill = spill_locator(&result.content).map(str::to_string);
+            recorder
+                .result_steps
+                .insert(result.id.clone(), recorder.steps.len());
             recorder.steps.push(TrajectoryStep {
                 step: recorder.steps.len() + 1,
                 thought: None,
@@ -217,15 +266,27 @@ pub fn record_rx4_event(recorder: &mut Rx4TrajectoryRecorder, event: &rx4::Event
                 response: None,
                 success: !result.is_error,
             });
-            if let Some(locator) = spill {
-                recorder.steps.push(TrajectoryStep {
-                    step: recorder.steps.len() + 1,
-                    thought: None,
-                    action: Some("spill".to_string()),
-                    action_args: None,
-                    observation: Some(locator),
-                    response: None,
-                    success: true,
+            if result.spill.is_none() {
+                if let Some(locator) = spill_locator(&result.content) {
+                    record_spill_notice(recorder, locator);
+                }
+            }
+        }
+        rx4::Event::ToolBackgrounded(call) => {
+            // rx4 reports a successful placeholder before the tool has finished.
+            if let Some(&index) = recorder.result_steps.get(&call.id) {
+                recorder.steps[index].success = false;
+            }
+        }
+        rx4::Event::BackgroundResultArrived { call, is_error } => {
+            if let Some(index) = recorder.result_steps.remove(&call.id) {
+                let step = &mut recorder.steps[index];
+                step.success = !is_error;
+                // The event contains the outcome, not the tool's output.
+                step.observation = Some(if *is_error {
+                    "background tool failed".into()
+                } else {
+                    "background tool completed".into()
                 });
             }
         }
@@ -275,6 +336,44 @@ pub fn record_rx4_event(recorder: &mut Rx4TrajectoryRecorder, event: &rx4::Event
                 observation: Some(retry_reason.clone()),
                 response: None,
                 success: false,
+            });
+        }
+        rx4::Event::Recovery { action, reason } => {
+            record_recovery_kind(recorder, *action, reason);
+        }
+        rx4::Event::ToolSpill {
+            status,
+            locator,
+            original_bytes,
+        } => {
+            record_tool_spill(recorder, *status, locator, *original_bytes);
+        }
+        rx4::Event::ProcessStart {
+            process_id,
+            program,
+        } => {
+            recorder.steps.push(TrajectoryStep {
+                step: recorder.steps.len() + 1,
+                thought: None,
+                action: Some("process_start".to_string()),
+                action_args: Some(process_id.clone()),
+                observation: Some(program.clone()),
+                response: None,
+                success: true,
+            });
+        }
+        rx4::Event::ProcessEnd {
+            process_id,
+            exit_code,
+        } => {
+            recorder.steps.push(TrajectoryStep {
+                step: recorder.steps.len() + 1,
+                thought: None,
+                action: Some("process_end".to_string()),
+                action_args: Some(process_id.clone()),
+                observation: Some(exit_code.map(|code| code.to_string()).unwrap_or_default()),
+                response: None,
+                success: matches!(exit_code, Some(0)),
             });
         }
         rx4::Event::ProcessStdin { process_id, bytes } => {
@@ -329,6 +428,298 @@ pub fn record_rx4_event(recorder: &mut Rx4TrajectoryRecorder, event: &rx4::Event
     }
 }
 
+pub fn record_recovery_action(
+    recorder: &mut Rx4TrajectoryRecorder,
+    action: &RecoveryAction,
+    source: &str,
+) {
+    let stuck = source == "stuck_tool";
+    let (name, args, observation, success) = match action {
+        RecoveryAction::Prefill(text) => {
+            if stuck {
+                (
+                    "stuck_tool",
+                    Some("prefill".to_string()),
+                    Some(text.clone()),
+                    true,
+                )
+            } else {
+                (
+                    "prefill",
+                    Some(source.to_string()),
+                    Some(text.clone()),
+                    true,
+                )
+            }
+        }
+        RecoveryAction::Nudge(text) => {
+            if stuck {
+                (
+                    "stuck_tool",
+                    Some("nudge".to_string()),
+                    Some(text.clone()),
+                    true,
+                )
+            } else {
+                ("nudge", Some(source.to_string()), Some(text.clone()), true)
+            }
+        }
+        RecoveryAction::Retry => {
+            if stuck {
+                ("stuck_tool", Some("retry".to_string()), None, false)
+            } else {
+                ("retry", Some(source.to_string()), None, false)
+            }
+        }
+        RecoveryAction::Halt(reason) => {
+            if stuck {
+                (
+                    "stuck_tool",
+                    Some("halt".to_string()),
+                    Some(reason.clone()),
+                    false,
+                )
+            } else {
+                (
+                    "halt",
+                    Some(source.to_string()),
+                    Some(reason.clone()),
+                    false,
+                )
+            }
+        }
+    };
+    recorder.steps.push(TrajectoryStep {
+        step: recorder.steps.len() + 1,
+        thought: None,
+        action: Some(name.to_string()),
+        action_args: args,
+        observation,
+        response: None,
+        success,
+    });
+}
+
+pub fn record_recovery_kind(
+    recorder: &mut Rx4TrajectoryRecorder,
+    action: RecoveryKind,
+    reason: &str,
+) {
+    let (name, success) = match action {
+        RecoveryKind::Prefill => ("prefill", true),
+        RecoveryKind::Nudge => ("nudge", true),
+        RecoveryKind::Retry => ("retry", false),
+        RecoveryKind::Halt => ("halt", false),
+    };
+    recorder.steps.push(TrajectoryStep {
+        step: recorder.steps.len() + 1,
+        thought: None,
+        action: Some(name.to_string()),
+        action_args: None,
+        observation: (!reason.is_empty()).then(|| reason.to_string()),
+        response: None,
+        success,
+    });
+}
+
+pub fn record_tool_spill(
+    recorder: &mut Rx4TrajectoryRecorder,
+    status: SpillStatus,
+    locator: impl Into<String>,
+    original_bytes: usize,
+) {
+    let (args, success) = match status {
+        SpillStatus::Inline => ("inline", true),
+        SpillStatus::Spilled => ("spilled", true),
+        SpillStatus::SpillFailed => ("spill_failed", false),
+    };
+    recorder.steps.push(TrajectoryStep {
+        step: recorder.steps.len() + 1,
+        thought: None,
+        action: Some("spill".to_string()),
+        action_args: Some(format!("{args}:{original_bytes}")),
+        observation: Some(locator.into()),
+        response: None,
+        success,
+    });
+}
+
+pub fn record_spill_notice(recorder: &mut Rx4TrajectoryRecorder, locator: impl Into<String>) {
+    recorder.steps.push(TrajectoryStep {
+        step: recorder.steps.len() + 1,
+        thought: None,
+        action: Some("spill".to_string()),
+        action_args: None,
+        observation: Some(locator.into()),
+        response: None,
+        success: true,
+    });
+}
+
+pub fn record_failure_notice(recorder: &mut Rx4TrajectoryRecorder, message: impl Into<String>) {
+    recorder.steps.push(TrajectoryStep {
+        step: recorder.steps.len() + 1,
+        thought: None,
+        action: Some("failure".to_string()),
+        action_args: None,
+        observation: Some(message.into()),
+        response: None,
+        success: false,
+    });
+}
+
+pub fn record_rx4_event_value(recorder: &mut Rx4TrajectoryRecorder, value: &serde_json::Value) {
+    let Some(ty) = value.get("type").and_then(|v| v.as_str()) else {
+        return;
+    };
+    match ty {
+        "Prefill" => {
+            record_recovery_action(
+                recorder,
+                &RecoveryAction::Prefill(json_text(value, &["text", "message"])),
+                recovery_source(value),
+            );
+        }
+        "Nudge" => {
+            record_recovery_action(
+                recorder,
+                &RecoveryAction::Nudge(json_text(value, &["text", "message"])),
+                recovery_source(value),
+            );
+        }
+        "StuckTool" | "StuckToolRecovery" => {
+            if let Some(action) = parse_recovery_action_field(value) {
+                record_recovery_action(recorder, &action, "stuck_tool");
+            } else {
+                record_failure_notice(recorder, "unsupported recovery action");
+            }
+        }
+        "Recovery" => {
+            let reason = json_text(value, &["reason", "text", "message"]);
+            if let Some(kind) = value
+                .get("action")
+                .filter(|_| value.get("source").is_none() && value.get("kind").is_none())
+                .and_then(|v| v.as_str())
+                .and_then(recovery_kind_from_name)
+            {
+                record_recovery_kind(recorder, kind, &reason);
+            } else if let Some(action) = parse_recovery_action_field(value) {
+                record_recovery_action(recorder, &action, recovery_source(value));
+            } else {
+                record_failure_notice(recorder, "unsupported recovery action");
+            }
+        }
+        "Spill" | "SpillNotice" | "ToolSpill" => {
+            if let Some(status) = value.get("status") {
+                let status = match status.as_str() {
+                    Some("inline") => SpillStatus::Inline,
+                    Some("spilled") => SpillStatus::Spilled,
+                    Some("spill_failed") => SpillStatus::SpillFailed,
+                    _ => {
+                        record_failure_notice(recorder, "unsupported spill status");
+                        return;
+                    }
+                };
+                let original_bytes = value
+                    .get("original_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                record_tool_spill(
+                    recorder,
+                    status,
+                    json_text(value, &["locator", "path", "observation"]),
+                    original_bytes,
+                );
+            } else {
+                record_spill_notice(
+                    recorder,
+                    json_text(value, &["locator", "path", "observation"]),
+                );
+            }
+        }
+        "Failure" | "FailureNotice" | "ToolFailure" => {
+            record_failure_notice(recorder, json_text(value, &["message", "reason", "error"]));
+        }
+        _ => {}
+    }
+}
+
+fn recovery_source(value: &serde_json::Value) -> &'static str {
+    let source = value
+        .get("source")
+        .and_then(|v| v.as_str())
+        .or_else(|| value.get("kind").and_then(|v| v.as_str()))
+        .unwrap_or("empty_turn");
+    if source.eq_ignore_ascii_case("stuck_tool") || source.eq_ignore_ascii_case("stuck-tool") {
+        "stuck_tool"
+    } else {
+        "empty_turn"
+    }
+}
+
+fn json_text(value: &serde_json::Value, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn parse_recovery_action_field(value: &serde_json::Value) -> Option<RecoveryAction> {
+    let text = json_text(value, &["text", "reason", "message"]);
+    if let Some(action) = value.get("action") {
+        if let Some(name) = action.as_str() {
+            return recovery_action_from_name(name, text);
+        }
+        if let Some(obj) = action.as_object() {
+            let tags = ["Prefill", "Nudge", "Retry", "Halt", "type"];
+            if tags.iter().filter(|tag| obj.contains_key(**tag)).count() != 1 {
+                return None;
+            }
+            if let Some(prefill) = obj.get("Prefill").and_then(|v| v.as_str()) {
+                return Some(RecoveryAction::Prefill(prefill.to_string()));
+            }
+            if let Some(nudge) = obj.get("Nudge").and_then(|v| v.as_str()) {
+                return Some(RecoveryAction::Nudge(nudge.to_string()));
+            }
+            if obj.contains_key("Retry") {
+                return Some(RecoveryAction::Retry);
+            }
+            if let Some(halt) = obj.get("Halt").and_then(|v| v.as_str()) {
+                return Some(RecoveryAction::Halt(halt.to_string()));
+            }
+            if let Some(ty) = obj.get("type").and_then(|v| v.as_str()) {
+                let inner = json_text(&serde_json::Value::Object(obj.clone()), &["text", "reason"]);
+                return recovery_action_from_name(ty, inner);
+            }
+        }
+        return None;
+    }
+    match value.get("recovery") {
+        Some(action) => recovery_action_from_name(action.as_str()?, text),
+        None => Some(RecoveryAction::Nudge(text)),
+    }
+}
+
+fn recovery_action_from_name(name: &str, text: String) -> Option<RecoveryAction> {
+    Some(match name {
+        "Prefill" | "prefill" => RecoveryAction::Prefill(text),
+        "Nudge" | "nudge" => RecoveryAction::Nudge(text),
+        "Retry" | "retry" => RecoveryAction::Retry,
+        "Halt" | "halt" => RecoveryAction::Halt(text),
+        _ => return None,
+    })
+}
+
+fn recovery_kind_from_name(name: &str) -> Option<RecoveryKind> {
+    match name {
+        "Prefill" | "prefill" => Some(RecoveryKind::Prefill),
+        "Nudge" | "nudge" => Some(RecoveryKind::Nudge),
+        "Retry" | "retry" => Some(RecoveryKind::Retry),
+        "Halt" | "halt" => Some(RecoveryKind::Halt),
+        _ => None,
+    }
+}
+
 fn spill_locator(content: &str) -> Option<&str> {
     let marker = "[truncated, full output at ";
     let start = content.find(marker)? + marker.len();
@@ -339,8 +730,10 @@ fn spill_locator(content: &str) -> Option<&str> {
 }
 
 pub fn apply_recorded_steps(trajectory: &mut Trajectory, recorder: &mut Rx4TrajectoryRecorder) {
+    let tool_calls = trajectory.tool_calls + recorder.completed_tools;
     let (steps, iterations) = recorder.take_steps();
     trajectory.absorb_recorded_steps(steps, iterations);
+    trajectory.tool_calls = tool_calls;
 }
 
 // ── Message translation ──────────────────────────────────────────────────
@@ -572,6 +965,15 @@ pub fn register_apollo_tools(
     tools: &[Arc<dyn UnthinkclawTool>],
     hook_ctx: &ToolHookContext,
 ) {
+    register_tools_with_owner(registry, tools, hook_ctx, None);
+}
+
+fn register_tools_with_owner(
+    registry: &mut rx4::ToolRegistry,
+    tools: &[Arc<dyn UnthinkclawTool>],
+    hook_ctx: &ToolHookContext,
+    owner: Option<&Arc<ToolSlot>>,
+) {
     use rx4::guardrails::classify_tool;
     use rx4::{ToolDefinition, ToolEffect, ToolExecuteBox};
 
@@ -583,12 +985,13 @@ pub fn register_apollo_tools(
 
         let tool_clone = Arc::clone(tool);
         let hook_ctx = hook_ctx.clone();
+        let owner = owner.cloned();
         let tool_name = name.clone();
-        let execute: ToolExecuteBox = Box::new(move |_ctx, args| {
+        let execute: ToolExecuteBox = Box::new(move |ctx, args| {
             let tool = Arc::clone(&tool_clone);
             let hook_ctx = hook_ctx.clone();
             let tool_name = tool_name.clone();
-            Box::pin(async move {
+            let call = async move {
                 let result =
                     execute_tool_with_hooks(&hook_ctx, &tool_name, &args, Some(&tool)).await;
 
@@ -599,6 +1002,31 @@ pub fn register_apollo_tools(
                     error_kind: None,
                     spill: None,
                 }
+            };
+            let Some(slot) = &owner else {
+                return Box::pin(call);
+            };
+            // An old rx4 task can start after the next prompt has installed its
+            // sender. Snapshot first, then check the task's own turn token.
+            let queue = slot.lock().clone();
+            let Some(queue) = queue.filter(|_| !ctx.cancellation.is_canceled()) else {
+                return Box::pin(async { rx4::ToolResult::err("", "turn cancelled") });
+            };
+
+            // rx4 0.7.5 can detach its batch tasks. Let them wait for replies,
+            // never own the work. An explicit rx4 abort closes the reply early.
+            let (mut reply, result) = tokio::sync::oneshot::channel();
+            let _ = queue.send(Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    _ = reply.closed() => {}
+                    output = call => { let _ = reply.send(output); }
+                }
+            }));
+            Box::pin(async move {
+                result
+                    .await
+                    .unwrap_or_else(|_| rx4::ToolResult::err("", "turn cancelled"))
             })
         });
 
@@ -668,6 +1096,8 @@ fn model_registry_for(provider: &dyn UnthinkclawProvider, model: &str) -> rx4::M
 pub struct RotaryAgentBridge {
     agent: rx4::Agent,
     hook_ctx: ToolHookContext,
+    tool_slot: Arc<ToolSlot>,
+    trajectory_recorders: Vec<Arc<std::sync::Mutex<Rx4TrajectoryRecorder>>>,
     /// Conversation messages maintained in rx4 format (per-session)
     messages: Vec<Message>,
     pty: Option<Arc<PtyWorker>>,
@@ -726,12 +1156,20 @@ impl RotaryAgentBridge {
 
         // Register apollo's tools into rx4's tool registry
         let mut tool_registry = rx4::ToolRegistry::new();
-        register_apollo_tools(&mut tool_registry, &config.tools, &config.hook_ctx);
+        let tool_slot = Arc::new(ToolSlot::default());
+        register_tools_with_owner(
+            &mut tool_registry,
+            &config.tools,
+            &config.hook_ctx,
+            Some(&tool_slot),
+        );
         agent.tools = Arc::new(tool_registry);
 
         Self {
             agent,
             hook_ctx: config.hook_ctx,
+            tool_slot,
+            trajectory_recorders: Vec::new(),
             messages: Vec::new(),
             pty: Some(runtime_pty_worker(&config.tools)),
         }
@@ -803,8 +1241,18 @@ impl RotaryAgentBridge {
     }
 
     pub fn subscribe_trajectory(&mut self, recorder: Arc<std::sync::Mutex<Rx4TrajectoryRecorder>>) {
+        // rx4 0.7.5 silently replaces a background placeholder when a tool
+        // finishes during a later batch. Only the timed receive also watches
+        // cancellation and aborts sibling reads. Keep that path, but wait for
+        // real results instead of switching to background placeholders.
+        self.agent.async_tools.enabled = true;
+        self.agent.async_tools.sync_window = std::time::Duration::MAX;
+        self.trajectory_recorders.push(Arc::clone(&recorder));
         self.agent.subscribe(move |event| {
-            recorder.lock().unwrap().on_event(event);
+            recorder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_event(event);
         });
     }
 
@@ -819,6 +1267,8 @@ impl RotaryAgentBridge {
     ///
     /// Returns the final assistant response text.
     pub async fn run_prompt(&mut self, prompt: &str) -> anyhow::Result<String> {
+        use futures_util::{stream::FuturesUnordered, StreamExt};
+
         // Track the last assistant message for the return value
         let last_response = Arc::new(parking_lot::RwLock::new(String::new()));
         let last_response_clone = Arc::clone(&last_response);
@@ -833,7 +1283,26 @@ impl RotaryAgentBridge {
             }
         });
 
-        self.agent.prompt(prompt).await?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        *self.tool_slot.lock() = Some(tx);
+        let _guard = PromptGuard {
+            slot: &self.tool_slot,
+            cancellation: self.agent.cancellation_handle(),
+            recorders: &self.trajectory_recorders,
+        };
+        // Poll tools concurrently here so dropping the turn drops their futures
+        // synchronously, before autoresearch can restore its checkpoint.
+        let mut pending_tools = FuturesUnordered::new();
+        let prompt = self.agent.prompt(prompt);
+        tokio::pin!(prompt);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut prompt => break result?,
+                Some(call) = rx.recv() => pending_tools.push(call),
+                Some(()) = pending_tools.next() => {}
+            }
+        }
 
         let response = last_response.read().clone();
         Ok(response)
@@ -862,7 +1331,7 @@ impl RotaryAgentBridge {
     /// Register additional tools at runtime.
     pub fn register_tools(&mut self, tools: &[Arc<dyn UnthinkclawTool>]) {
         if let Some(registry) = Arc::get_mut(&mut self.agent.tools) {
-            register_apollo_tools(registry, tools, &self.hook_ctx);
+            register_tools_with_owner(registry, tools, &self.hook_ctx, Some(&self.tool_slot));
         } else {
             tracing::warn!("cannot register rx4 tools while the registry is shared");
         }
@@ -1253,7 +1722,8 @@ mod tests {
     #[test]
     fn rx4_events_become_trajectory_steps() {
         let mut recorder = Rx4TrajectoryRecorder::default();
-        recorder.on_event(&rx4::Event::TurnStart { turn: 2 });
+        recorder.on_event(&rx4::Event::TurnStart { turn: 0 });
+        recorder.on_event(&rx4::Event::TurnStart { turn: 1 });
         recorder.on_event(&rx4::Event::ToolExecutionStart(rx4::ToolCall {
             id: "c1".into(),
             name: "probe".into(),
@@ -1304,5 +1774,189 @@ mod tests {
         assert_eq!(steps[4].action.as_deref(), Some("permissions"));
         assert_eq!(steps[5].action.as_deref(), Some("patch"));
         assert_eq!(steps[6].action.as_deref(), Some("recovery"));
+    }
+
+    #[test]
+    fn recovery_actions_become_trajectory_steps() {
+        let mut recorder = Rx4TrajectoryRecorder::default();
+        record_recovery_action(&mut recorder, &rx4::recover_empty_turn(0, 3), "empty_turn");
+        record_recovery_action(&mut recorder, &rx4::recover_empty_turn(1, 3), "empty_turn");
+        record_recovery_action(&mut recorder, &RecoveryAction::Retry, "empty_turn");
+        record_recovery_action(&mut recorder, &rx4::recover_empty_turn(2, 3), "empty_turn");
+        record_recovery_action(&mut recorder, &rx4::recover_stuck_tool(0, 3), "stuck_tool");
+        record_recovery_action(&mut recorder, &RecoveryAction::Retry, "stuck_tool");
+        record_recovery_action(&mut recorder, &rx4::recover_stuck_tool(2, 3), "stuck_tool");
+        let (steps, _) = recorder.take_steps();
+        let actions: Vec<_> = steps
+            .iter()
+            .map(|step| {
+                (
+                    step.action.as_deref(),
+                    step.action_args.as_deref(),
+                    step.success,
+                )
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                (Some("prefill"), Some("empty_turn"), true),
+                (Some("nudge"), Some("empty_turn"), true),
+                (Some("retry"), Some("empty_turn"), false),
+                (Some("halt"), Some("empty_turn"), false),
+                (Some("stuck_tool"), Some("nudge"), true),
+                (Some("stuck_tool"), Some("retry"), false),
+                (Some("stuck_tool"), Some("halt"), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn typed_recovery_spill_and_process_events_become_trajectory_steps() {
+        let mut recorder = Rx4TrajectoryRecorder::default();
+        recorder.on_event(&rx4::Event::Recovery {
+            action: RecoveryKind::Prefill,
+            reason: "Continue from where you left off.".into(),
+        });
+        recorder.on_event(&rx4::Event::Recovery {
+            action: RecoveryKind::Nudge,
+            reason: "Your last turn was empty.".into(),
+        });
+        recorder.on_event(&rx4::Event::Recovery {
+            action: RecoveryKind::Retry,
+            reason: String::new(),
+        });
+        recorder.on_event(&rx4::Event::Recovery {
+            action: RecoveryKind::Halt,
+            reason: "empty turn limit reached (2/3)".into(),
+        });
+        recorder.on_event(&rx4::Event::ToolSpill {
+            status: SpillStatus::Spilled,
+            locator: "file://spill.txt".into(),
+            original_bytes: 20_000,
+        });
+        recorder.on_event(&rx4::Event::ToolSpill {
+            status: SpillStatus::SpillFailed,
+            locator: String::new(),
+            original_bytes: 20,
+        });
+        recorder.on_event(&rx4::Event::ProcessStart {
+            process_id: "p1".into(),
+            program: "cat".into(),
+        });
+        recorder.on_event(&rx4::Event::ProcessEnd {
+            process_id: "p1".into(),
+            exit_code: Some(0),
+        });
+        recorder.on_event(&rx4::Event::ProcessEnd {
+            process_id: "p2".into(),
+            exit_code: Some(1),
+        });
+        let (steps, _) = recorder.take_steps();
+        let actions: Vec<_> = steps
+            .iter()
+            .map(|step| {
+                (
+                    step.action.as_deref(),
+                    step.action_args.as_deref(),
+                    step.observation.as_deref(),
+                    step.success,
+                )
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                (
+                    Some("prefill"),
+                    None,
+                    Some("Continue from where you left off."),
+                    true
+                ),
+                (Some("nudge"), None, Some("Your last turn was empty."), true),
+                (Some("retry"), None, None, false),
+                (
+                    Some("halt"),
+                    None,
+                    Some("empty turn limit reached (2/3)"),
+                    false
+                ),
+                (
+                    Some("spill"),
+                    Some("spilled:20000"),
+                    Some("file://spill.txt"),
+                    true
+                ),
+                (Some("spill"), Some("spill_failed:20"), Some(""), false),
+                (Some("process_start"), Some("p1"), Some("cat"), true),
+                (Some("process_end"), Some("p1"), Some("0"), true),
+                (Some("process_end"), Some("p2"), Some("1"), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn forthcoming_typed_event_values_become_trajectory_steps() {
+        let mut recorder = Rx4TrajectoryRecorder::default();
+        record_rx4_event_value(
+            &mut recorder,
+            &serde_json::json!({"type": "Prefill", "text": "continue"}),
+        );
+        record_rx4_event_value(
+            &mut recorder,
+            &serde_json::json!({"type": "Nudge", "text": "say something"}),
+        );
+        record_rx4_event_value(
+            &mut recorder,
+            &serde_json::json!({
+                "type": "StuckTool",
+                "action": "Nudge",
+                "text": "change args"
+            }),
+        );
+        record_rx4_event_value(
+            &mut recorder,
+            &serde_json::json!({
+                "type": "Recovery",
+                "action": "halt",
+                "reason": "empty turn limit reached"
+            }),
+        );
+        record_rx4_event_value(
+            &mut recorder,
+            &serde_json::json!({"type": "Spill", "locator": "file://spill.txt"}),
+        );
+        record_rx4_event_value(
+            &mut recorder,
+            &serde_json::json!({"type": "FailureNotice", "message": "tool blew up"}),
+        );
+        let (steps, _) = recorder.take_steps();
+        let actions: Vec<_> = steps
+            .iter()
+            .map(|step| {
+                (
+                    step.action.as_deref(),
+                    step.action_args.as_deref(),
+                    step.observation.as_deref(),
+                    step.success,
+                )
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                (Some("prefill"), Some("empty_turn"), Some("continue"), true),
+                (
+                    Some("nudge"),
+                    Some("empty_turn"),
+                    Some("say something"),
+                    true
+                ),
+                (Some("stuck_tool"), Some("nudge"), Some("change args"), true),
+                (Some("halt"), None, Some("empty turn limit reached"), false),
+                (Some("spill"), None, Some("file://spill.txt"), true),
+                (Some("failure"), None, Some("tool blew up"), false),
+            ]
+        );
     }
 }
