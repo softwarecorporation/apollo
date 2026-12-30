@@ -387,6 +387,111 @@ async fn telegram_conformance() {
     channel.stop().await.unwrap();
 }
 
+#[cfg(feature = "channel-telegram")]
+fn telegram_media_channel(base: &str) -> apollo::channels::telegram::TelegramChannel {
+    use apollo::channels::telegram::{TelegramChannel, TelegramIngressFilter};
+
+    let ingress = TelegramIngressFilter::new(vec!["42".into()], vec!["9".into()]);
+    TelegramChannel::new("tok".into(), 42)
+        .with_api_base(base)
+        .with_ingress_filter(ingress)
+}
+
+#[cfg(all(feature = "channel-telegram", unix))]
+#[tokio::test]
+async fn telegram_delivers_voice_and_audio_as_text() {
+    // Isolate PATH and TMPDIR in the poller process: never load a real Whisper
+    // model or count another test's downloads in the system temp directory.
+    const PORT: &str = "APOLLO_TEST_TELEGRAM_MEDIA_PORT";
+    if let Ok(port) = std::env::var(PORT) {
+        let port: u16 = port.parse().unwrap();
+        let mut channel = telegram_media_channel(&format!("http://127.0.0.1:{port}"));
+        let mut rx = channel.start().await.unwrap();
+        for id in ["5", "6"] {
+            let msg = assert_receives("telegram audio", &mut rx).await;
+            assert_eq!(msg.id, id);
+            assert_eq!(msg.chat_id, "42");
+            assert!(msg.text.contains("python3 is missing"));
+        }
+        return;
+    }
+
+    let mock = Mock::start(Arc::new(|path| match path {
+        "/bottok/getUpdates" => json(
+            r#"{"ok":true,"result":[
+                {"update_id":1,"message":{"message_id":5,"chat":{"id":42},"from":{"id":9},
+                    "voice":{"file_id":"voice-id"}}},
+                {"update_id":2,"message":{"message_id":6,"chat":{"id":42},"from":{"id":9},
+                    "audio":{"file_id":"audio-id"}}}]}"#,
+        ),
+        "/bottok/getFile" => json(r#"{"ok":true,"result":{"file_path":"voice/sample.ogg"}}"#),
+        "/file/bottok/voice/sample.ogg" => (200, "OggS-test".into()),
+        _ => (404, String::new()),
+    }))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "telegram_delivers_voice_and_audio_as_text"])
+        .env(PORT, mock.base.strip_prefix("http://127.0.0.1:").unwrap())
+        .env("PATH", dir.path())
+        .env("TMPDIR", dir.path())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "isolated Telegram poller failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let hits = mock.hits();
+    let requests: Vec<_> = hits
+        .iter()
+        .filter(|h| !h.path.ends_with("/getUpdates"))
+        .map(|h| (h.method.as_str(), h.path.as_str(), h.query.as_str()))
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            ("GET", "/bottok/getFile", "file_id=voice-id"),
+            ("GET", "/file/bottok/voice/sample.ogg", ""),
+            ("GET", "/bottok/getFile", "file_id=audio-id"),
+            ("GET", "/file/bottok/voice/sample.ogg", ""),
+        ]
+    );
+    let mut files = tokio::fs::read_dir(dir.path()).await.unwrap();
+    assert!(files.next_entry().await.unwrap().is_none(), "audio leaked");
+}
+
+#[cfg(feature = "channel-telegram")]
+#[tokio::test]
+async fn telegram_delivers_a_sticker_as_a_description() {
+    let mock = Mock::start(Arc::new(|path| match path {
+        "/bottok/getUpdates" => json(
+            r#"{"ok":true,"result":[
+                {"update_id":1,"message":{"message_id":5,"chat":{"id":42},"from":{"id":9}}},
+                {"update_id":2,"message":{"message_id":6,"chat":{"id":42},"from":{"id":8},
+                    "sticker":{"file_id":"denied"}}},
+                {"update_id":3,"message":{"message_id":7,"chat":{"id":42},"from":{"id":9},
+                    "sticker":{"file_id":"f1","file_unique_id":"u1","emoji":"🙂",
+                    "set_name":"test_set","is_animated":true}}}]}"#,
+        ),
+        _ => (404, String::new()),
+    }))
+    .await;
+
+    let mut channel = telegram_media_channel(&mock.base);
+    let mut rx = channel.start().await.unwrap();
+    let msg = assert_receives("telegram sticker", &mut rx).await;
+    assert_eq!(msg.id, "7", "skip contentless and disallowed updates");
+    assert_eq!(msg.sender_id, "9");
+    assert!(msg.text.contains('🙂'));
+    assert!(msg.text.contains("test_set"));
+    assert!(msg.text.contains("animated"));
+}
+
 /// A reply longer than Telegram's 4096-char limit must go out as several
 /// `sendMessage` calls, each within the limit — not as one rejected request.
 #[cfg(feature = "channel-telegram")]

@@ -198,6 +198,28 @@ mod tests {
         assert_eq!(tools[0].name(), "echoer");
     }
 
+    #[test]
+    fn build_with_no_tools_returns_empty() {
+        let mut entry = entry_with_tool("hermes:good", "/bin/echo", &[]);
+        entry.tools.clear();
+        assert!(HostPluginToolAdapter::build(&entry, &["hermes:good".into()]).is_empty());
+    }
+
+    #[test]
+    fn build_multiple_tools() {
+        let mut entry = entry_with_tool("hermes:good", "/bin/echo", &[]);
+        entry.tools.push(HostPluginTool {
+            name: "echoer2".into(),
+            description: "echoes 2".into(),
+            command: "/bin/echo".into(),
+            args: vec![],
+        });
+        let tools = HostPluginToolAdapter::build(&entry, &["hermes:good".into()]);
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].name(), "echoer");
+        assert_eq!(tools[1].name(), "echoer2");
+    }
+
     #[tokio::test]
     async fn arguments_go_to_stdin_not_argv() {
         // `cat` proves the payload arrived on stdin: if arguments were passed
