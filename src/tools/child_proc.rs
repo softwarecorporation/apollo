@@ -57,17 +57,52 @@ pub fn is_secret_env_name(name: &str) -> bool {
     SECRET_MARKERS.iter().any(|m| upper.contains(m))
 }
 
-/// apollo's environment with every secret-bearing variable removed.
+fn child_vars() -> impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os().filter(|(name, _)| {
+        // Removing only GIT_CONFIG_KEY_n breaks Git and leaves its value exposed.
+        name.to_str().is_some_and(|name| {
+            !is_secret_env_name(name)
+                && !name.starts_with("GIT_CONFIG_VALUE_")
+                && !matches!(name, "GIT_CONFIG_COUNT" | "GIT_CONFIG_PARAMETERS")
+        })
+    })
+}
+
+/// apollo's Unicode environment with every secret-bearing variable removed.
 pub fn child_env() -> Vec<(String, String)> {
-    std::env::vars()
-        .filter(|(name, _)| !is_secret_env_name(name))
+    child_vars()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect()
 }
 
 /// Apply the filtered environment to a command, clearing the inherited one
 /// first so nothing new leaks in by default.
 pub fn scrub(command: &mut tokio::process::Command) -> &mut tokio::process::Command {
-    command.env_clear().envs(child_env())
+    command.env_clear().envs(child_vars())
+}
+
+/// Let the working directory select the repository, even inside a Git hook.
+pub fn isolated_git() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("git");
+    scrub(&mut command);
+    for name in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    ] {
+        command.env_remove(name);
+    }
+    command
 }
 
 /// Wait for a child, reading both pipes concurrently so a chatty command

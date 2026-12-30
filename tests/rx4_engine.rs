@@ -504,7 +504,7 @@ async fn coding_swarm_deployments_do_not_share_conversation_history() {
 #[tokio::test]
 async fn autonomous_preserves_existing_work_in_nested_workspace() {
     async fn git(cwd: &std::path::Path, args: &[&str]) -> String {
-        let output = tokio::process::Command::new("git")
+        let output = apollo::tools::child_proc::isolated_git()
             .args(args)
             .current_dir(cwd)
             .output()
@@ -592,7 +592,7 @@ async fn autonomous_preserves_existing_work_in_nested_workspace() {
 }
 
 async fn autonomous_git(cwd: &std::path::Path, args: &[&str]) -> String {
-    let output = tokio::process::Command::new("git")
+    let output = apollo::tools::child_proc::isolated_git()
         .args(args)
         .current_dir(cwd)
         .output()
