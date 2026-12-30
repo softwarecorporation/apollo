@@ -174,6 +174,11 @@ fn split_blocks(text: &str) -> Vec<String> {
 
     for line in text.lines() {
         let trimmed = line.trim_start();
+        // A closing fence ends a Telegram message. Its separator lines don't
+        // belong at the top of the next message, but indentation does.
+        if !blocks.is_empty() && current.is_empty() && trimmed.is_empty() {
+            continue;
+        }
         if trimmed.starts_with("```") {
             if !current.trim().is_empty() && !in_code_block {
                 blocks.push(current.trim_end().to_string());
@@ -302,15 +307,23 @@ fn chunk_code_block(block: &str, max_len: usize) -> Vec<String> {
     let opening = lines.next().unwrap_or("```text");
     let language = opening.trim_start_matches("```");
     let closing = "```";
-    let content_lines: Vec<&str> = lines.filter(|line| *line != closing).collect();
-
     let wrapper_len = opening.len() + closing.len() + 2;
-    let available = max_len.saturating_sub(wrapper_len).max(1);
+    let available = max_len.saturating_sub(wrapper_len);
+    // Repeating the fence must leave room for every whole UTF-8 character.
+    if available == 0
+        || (available < 4
+            && lines
+                .clone()
+                .flat_map(str::chars)
+                .any(|ch| ch.len_utf8() > available))
+    {
+        return hard_split_text(block, max_len);
+    }
 
     let mut chunks = Vec::new();
     let mut current = String::new();
 
-    for line in content_lines {
+    for line in lines.filter(|line| *line != closing) {
         let candidate_len = if current.is_empty() {
             line.len()
         } else {
@@ -500,6 +513,28 @@ mod tests {
         for chunk in &chunks {
             let fences = chunk.matches("```").count();
             assert!(fences == 0 || fences == 2, "unbalanced fences in {chunk:?}");
+        }
+    }
+
+    #[test]
+    fn telegram_chunker_skips_blank_lines_after_fences_but_keeps_indentation() {
+        let code = "```rust\n\n    fn a() {}\n```";
+        let prose = "  indented\n\nnext";
+        let input = format!("{code}\n\n{prose}\n\n{code}\n \n\n{prose}");
+        let chunks = chunk_outgoing_text(FormatTarget::Telegram, &input, code.len());
+        assert_eq!(chunks, [code, prose, code, prose]);
+    }
+
+    #[test]
+    fn telegram_chunker_keeps_oversized_fences_within_the_limit() {
+        let first = "```rust\nfn a() {}\n```";
+        for (tag_len, body) in [(4092, "a"), (4088, "b"), (4087, "a🦀")] {
+            let second = format!("```{}\n{body}\n```", "x".repeat(tag_len));
+            let input = format!("{first}\n\n{second}");
+            let chunks = chunk_outgoing_text(FormatTarget::Telegram, &input, 4096);
+            assert_eq!(chunks[0], first);
+            assert!(chunks.iter().all(|chunk| chunk.len() <= 4096));
+            assert_eq!(chunks[1..].concat(), second);
         }
     }
 

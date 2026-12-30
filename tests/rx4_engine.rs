@@ -349,6 +349,18 @@ async fn channel_closure_ends_runtime_with_live_heartbeat() {
     .await
     .expect("closed channel must not wait for heartbeat")
     .unwrap();
+
+    let (_heartbeat, rx) = tokio::sync::mpsc::channel(1);
+    let (_cron, jobs) = tokio::sync::mpsc::channel(1);
+    let scheduler = Arc::new(apollo::cron_scheduler::CronScheduler::new_noop());
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        h.runner
+            .run_with_runtime_rx(&mut ClosedChannel, rx, jobs, scheduler),
+    )
+    .await
+    .expect("closed channel must not wait for heartbeat or cron")
+    .unwrap();
 }
 
 /// rx4 must actually cycle a tool, and the final text must come back out

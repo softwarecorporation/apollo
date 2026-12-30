@@ -473,7 +473,6 @@ impl AgentRunner {
             let msg = tokio::select! {
                 msg = rx.recv() => match msg { Some(msg) => msg, None => break },
                 Some(msg) = extra_rx.recv() => msg,
-                else => break,
             };
 
             let _ = channel.send_typing(&msg.chat_id).await;
@@ -531,7 +530,6 @@ impl AgentRunner {
                 msg = rx.recv() => match msg { Some(msg) => RuntimeInput::Message(msg), None => break },
                 Some(msg) = extra_rx.recv() => RuntimeInput::Message(msg),
                 Some(job) = cron_rx.recv() => RuntimeInput::Cron(job),
-                else => break,
             };
             match input {
                 RuntimeInput::Message(msg) => {
