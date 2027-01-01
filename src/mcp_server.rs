@@ -14,10 +14,10 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use crate::agent::rotary_bridge::execute_tool_with_hooks;
+use crate::agent::rotary_bridge::{execute_call_with_hooks, execute_tool_with_hooks};
 use crate::agent::{AgentRunner, ToolHookContext};
 use crate::channels::traits::{Channel, IncomingMessage, OutgoingMessage};
-use crate::tools::traits::{Tool, ToolSpec};
+use crate::tools::traits::{Tool, ToolResult, ToolSpec};
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -741,18 +741,12 @@ async fn handle_tools_call(
     // Handle the "ask" meta-tool. It calls no tool itself, but it is still a
     // tool call from the client's side, so permission rules get a say.
     if name == "ask" {
-        if let crate::agent::hooks::HookDecision::Block(reason) =
-            hook_ctx.check_pre_tool(name, &args_str).await
-        {
-            return JsonRpcResponse::success(
-                id,
-                serde_json::json!({
-                    "content": [{"type": "text", "text": reason}],
-                    "isError": true
-                }),
-            );
-        }
-        if let Some(provider) = provider {
+        let mut missing_provider = false;
+        let result = execute_call_with_hooks(hook_ctx, name, &args_str, async {
+            let Some(provider) = provider else {
+                missing_provider = true;
+                return ToolResult::error("No provider configured for ask tool");
+            };
             let message = arguments
                 .get("message")
                 .and_then(|m| m.as_str())
@@ -760,27 +754,19 @@ async fn handle_tools_call(
             let model_name = model.as_deref().unwrap_or("claude-sonnet-4-5");
 
             match provider.simple_chat(message, model_name).await {
-                Ok(response) => {
-                    return JsonRpcResponse::success(
-                        id,
-                        serde_json::json!({
-                            "content": [{"type": "text", "text": response}]
-                        }),
-                    );
-                }
-                Err(e) => {
-                    return JsonRpcResponse::success(
-                        id,
-                        serde_json::json!({
-                            "content": [{"type": "text", "text": format!("Error: {}", e)}],
-                            "isError": true
-                        }),
-                    );
-                }
+                Ok(response) => ToolResult::success(response),
+                Err(e) => ToolResult::error(format!("Error: {e}")),
             }
-        } else {
-            return JsonRpcResponse::error(id, -32602, "No provider configured for ask tool");
+        })
+        .await;
+        if missing_provider {
+            return JsonRpcResponse::error(id, -32602, result.output);
         }
+        let mut reply = serde_json::json!({"content": [{"type": "text", "text": result.output}]});
+        if result.is_error {
+            reply["isError"] = Value::Bool(true);
+        }
+        return JsonRpcResponse::success(id, reply);
     }
 
     // Find and execute the matching tool
@@ -807,7 +793,6 @@ async fn handle_tools_call(
 mod tests {
     use super::*;
     use crate::agent::hooks::PermissionHook;
-    use crate::tools::traits::ToolResult;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Stands in for `shell`: counts how often it actually ran.
@@ -872,6 +857,77 @@ mod tests {
     async fn ask_honours_permission_deny_rules() {
         let resp = handle_request(&call("ask"), &[], &None, &None, &deny("ask")).await;
         assert_eq!(resp.result.expect("blocked, not missing")["isError"], true);
+
+        let resp = handle_request(&call("ask"), &[], &None, &None, &deny("other")).await;
+        assert_eq!(resp.error.expect("missing provider").code, -32602);
+    }
+
+    #[tokio::test]
+    async fn ask_reports_each_result_once_including_denials_and_provider_errors() {
+        use crate::agent::hooks::{HookDecision, ToolHook};
+        use crate::providers::{ChatRequest, ChatResponse, Provider};
+
+        struct Scripted;
+
+        #[async_trait::async_trait]
+        impl Provider for Scripted {
+            fn name(&self) -> &str {
+                "scripted"
+            }
+
+            async fn chat(&self, request: &ChatRequest<'_>) -> anyhow::Result<ChatResponse> {
+                match request.messages[0].content.as_str() {
+                    "ok" => Ok(ChatResponse {
+                        text: Some("answer".into()),
+                        ..Default::default()
+                    }),
+                    "fail" => anyhow::bail!("provider offline"),
+                    _ => panic!("a denied call reached the provider"),
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct Observer(parking_lot::Mutex<Vec<(String, String, bool)>>);
+
+        #[async_trait::async_trait]
+        impl ToolHook for Observer {
+            async fn before_tool_use(&self, _: &str, args: &str) -> HookDecision {
+                if serde_json::from_str::<Value>(args).unwrap()["message"] == "deny" {
+                    HookDecision::Block("denied".into())
+                } else {
+                    HookDecision::Allow
+                }
+            }
+
+            async fn after_tool_result(&self, name: &str, args: &str, result: &ToolResult) {
+                assert_eq!(name, "ask");
+                self.0
+                    .lock()
+                    .push((args.into(), result.output.clone(), result.is_error));
+            }
+        }
+
+        let observer = Arc::new(Observer::default());
+        let hooks = ToolHookContext::new(vec![observer.clone()], None);
+        let provider: Option<Arc<dyn Provider>> = Some(Arc::new(Scripted));
+        for (message, text, error) in [
+            ("ok", "answer", false),
+            ("fail", "Error: provider offline", true),
+            ("deny", "Blocked by policy: denied", true),
+        ] {
+            let mut request = call("ask");
+            let args = serde_json::json!({"message": message});
+            request.params.as_mut().unwrap()["arguments"] = args.clone();
+            let reply = handle_request(&request, &[], &provider, &None, &hooks).await;
+            let result = reply.result.unwrap();
+            assert_eq!(result["content"][0]["text"], text);
+            assert_eq!(result["isError"].as_bool().unwrap_or(false), error);
+            assert_eq!(
+                std::mem::take(&mut *observer.0.lock()),
+                [(args.to_string(), text.into(), error)]
+            );
+        }
     }
 
     async fn serve(runs: Arc<AtomicUsize>) -> String {
