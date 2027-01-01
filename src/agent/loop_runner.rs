@@ -750,6 +750,8 @@ impl AgentRunner {
                 let allow_shell = self.skill_allow_shell;
                 let trusted_dirs = self.trusted_skill_dirs.clone();
                 let preprocessed = tokio::task::spawn_blocking(move || {
+                    // Resolve the file and its template directory through the same link.
+                    let location = location.canonicalize().ok()?;
                     let content = std::fs::read_to_string(&location).ok()?;
                     let trusted = skills::inline_shell_trusted(
                         &location,
