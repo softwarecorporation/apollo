@@ -535,7 +535,7 @@ pub async fn run_mcp_server_http(
     cfg: McpHttpConfig,
     addr: std::net::SocketAddr,
 ) -> anyhow::Result<()> {
-    let token = mcp_http_token(addr)?;
+    let token = tokio::task::spawn_blocking(move || mcp_http_token(addr)).await??;
     let app = router(cfg, token);
 
     tracing::info!("MCP HTTP server listening on {}", addr);

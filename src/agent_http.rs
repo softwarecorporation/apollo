@@ -207,10 +207,31 @@ pub fn load_or_create_token() -> anyhow::Result<String> {
     }
 
     let path = token_path().ok_or_else(|| anyhow::anyhow!("cannot locate HOME for token file"))?;
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        if !existing.trim().is_empty() {
-            return Ok(existing.trim().to_string());
-        }
+    let read = || match std::fs::read_to_string(&path) {
+        Ok(value) => Ok((!value.trim().is_empty()).then(|| value.trim().to_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    if let Some(token) = read()? {
+        return Ok(token);
+    }
+
+    // The token is replaced by rename. Lock a stable sibling so the desktop
+    // and MCP servers agree on the winner of simultaneous first starts.
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = std::fs::File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(path.with_extension("lock"))?;
+    lock.lock()?;
+    if let Some(token) = read()? {
+        return Ok(token);
     }
 
     let token = format!(
@@ -218,9 +239,6 @@ pub fn load_or_create_token() -> anyhow::Result<String> {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     // Readable only by the owner — anyone who can read it can drive the agent.
     crate::fs_secure::write_secret_file(&path, &token)?;
     tracing::info!("wrote a new apollo HTTP token to {}", path.display());
@@ -291,15 +309,19 @@ pub(crate) fn authorize_with(
 #[must_use = "await this handle on shutdown, or in-flight requests are cut off"]
 pub fn spawn_http_server(runner: Arc<AgentRunner>) -> tokio::task::JoinHandle<()> {
     let addr = http_listen_addr();
-    match load_or_create_token() {
-        Ok(token) => {
-            let _ = HTTP_TOKEN.set(token);
-        }
-        Err(e) => {
-            tracing::error!("apollo http token: {e}; /v1/chat will refuse all requests");
-        }
-    }
     tokio::spawn(async move {
+        match tokio::task::spawn_blocking(load_or_create_token).await {
+            Ok(Ok(token)) => {
+                let _ = HTTP_TOKEN.set(token);
+            }
+            Ok(Err(e)) => {
+                tracing::error!("apollo http token: {e}; /v1/chat will refuse all requests");
+            }
+            Err(e) => {
+                tracing::error!("apollo http token task failed: {e}");
+                return;
+            }
+        }
         let app = Router::new()
             .route("/health", get(|| async { "ok" }))
             .route("/v1/chat", post(chat_handler))
@@ -663,6 +685,31 @@ mod tests {
                 // Verify it was written to disk
                 let disk_token = std::fs::read_to_string(&token_file).unwrap();
                 assert_eq!(token, disk_token);
+            },
+        );
+    }
+
+    #[test]
+    fn concurrent_servers_use_the_same_first_run_token() {
+        let home = tempfile::tempdir().unwrap();
+        temp_env::with_vars(
+            [("APOLLO_HTTP_TOKEN", None), ("HOME", home.path().to_str())],
+            || {
+                let start = std::sync::Barrier::new(8);
+                std::thread::scope(|scope| {
+                    let servers: Vec<_> = (0..8)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                start.wait();
+                                load_or_create_token().unwrap()
+                            })
+                        })
+                        .collect();
+                    let tokens: Vec<_> = servers.into_iter().map(|s| s.join().unwrap()).collect();
+                    let saved =
+                        std::fs::read_to_string(home.path().join(".apollo/http-token")).unwrap();
+                    assert!(!saved.is_empty() && tokens.iter().all(|token| token == &saved));
+                });
             },
         );
     }
