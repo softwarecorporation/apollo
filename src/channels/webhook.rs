@@ -159,9 +159,12 @@ impl JwtVerifier {
             .attempted
             .is_some_and(|at| at.elapsed() < Self::MIN_REFRESH);
         if due && !throttled {
-            cache.attempted = Some(std::time::Instant::now());
-            match self.fetch().await {
-                Ok(set) => cache.set = Some((std::time::Instant::now(), set)),
+            let fetched = self.fetch().await;
+            // A timeout can take the entire cooldown. Start it when the fetch ends.
+            let finished = std::time::Instant::now();
+            cache.attempted = Some(finished);
+            match fetched {
+                Ok(set) => cache.set = Some((finished, set)),
                 // Keep the stale set (up to MAX_STALE) rather than failing
                 // every request while the endpoint is briefly unreachable.
                 Err(e) => tracing::warn!("webhook JWKS fetch from {} failed: {e}", self.jwks_url),
@@ -232,7 +235,9 @@ mod tests {
     async fn failed_jwks_fetches_are_throttled() {
         let hits = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&hits);
+        let (received_tx, mut received_rx) = mpsc::unbounded_channel();
         let app = Router::new().fallback(move || {
+            received_tx.send(std::time::Instant::now()).unwrap();
             counted.fetch_add(1, Ordering::SeqCst);
             async { StatusCode::INTERNAL_SERVER_ERROR }
         });
@@ -256,5 +261,11 @@ mod tests {
             assert!(!verifier.verify(&headers, b"").await);
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1, "one fetch, then throttled");
+        let received_at = received_rx.recv().await.unwrap();
+        let attempted = verifier.keys.lock().await.attempted.unwrap();
+        assert!(
+            attempted >= received_at,
+            "refresh cooldown must not start before the handler receives the request"
+        );
     }
 }
