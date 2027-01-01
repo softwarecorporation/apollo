@@ -53,7 +53,7 @@ Goals:
 > Working identically: pre/post tool hooks, plugin pre-tool blocking,
 > `BeforeToolCall`/`AfterToolCall` lifecycle events, and
 > `ToolStart`/`ToolEnd` stream events — all funnel through
-> `rotary_bridge::execute_tool_with_hooks`. Draft progress works because the
+> `rotary_bridge::execute_call_with_hooks`. Draft progress works because the
 > bridge is handed the turn's stream sink.
 >
 > Trajectory recording stays in apollo and is fed from `rx4::Event`
@@ -429,18 +429,20 @@ verification material is missing rather than accepting unverified posts.
 
 ### Allowlists
 
-`[channel].allowed_chat_ids` / `allowed_sender_ids` apply to every channel:
-Telegram checks them in its poll loop, everything else is wrapped in
-`channels::FilteredChannel` in `main.rs`. A non-empty list must match; an
-empty sender id does not bypass it.
+`[channel].allowed_chat_ids` / `allowed_sender_ids` apply to messaging
+channels. The interactive CLI accepts local input without these checks.
+Telegram checks the lists in its poll loop. `main.rs` wraps Discord and
+registry-built channels in `channels::FilteredChannel`. A non-empty list
+must match; an empty sender id does not bypass it.
 
 ### MCP server
 
 `apollo mcp --port` serves `/mcp`, `/` and `/chat` behind the desktop HTTP
 API's gates (`agent_http::authorize_with`: bearer token + `Origin` refusal).
 It binds `--host 127.0.0.1` by default and refuses a non-loopback bind unless
-`APOLLO_HTTP_TOKEN` is set. Every `tools/call`, stdio or HTTP, goes through
-`rotary_bridge::execute_tool_with_hooks`, so permission rules apply to it.
+`APOLLO_HTTP_TOKEN` is set. On both stdio and HTTP, registered tools and
+`ask` share `rotary_bridge::execute_call_with_hooks`. Denied calls skip
+execution but still notify the result hooks.
 
 ## 6) Providers
 
