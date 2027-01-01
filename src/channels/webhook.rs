@@ -159,8 +159,10 @@ impl JwtVerifier {
             .attempted
             .is_some_and(|at| at.elapsed() < Self::MIN_REFRESH);
         if due && !throttled {
+            // Record the attempt before awaiting so cancellation cannot skip the cooldown.
+            cache.attempted = Some(std::time::Instant::now());
             let fetched = self.fetch().await;
-            // A timeout can take the entire cooldown. Start it when the fetch ends.
+            // A timeout can take the entire cooldown. Restart it when the fetch ends.
             let finished = std::time::Instant::now();
             cache.attempted = Some(finished);
             match fetched {
@@ -267,5 +269,29 @@ mod tests {
             attempted >= received_at,
             "refresh cooldown must not start before the handler receives the request"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_jwks_fetches_are_throttled() {
+        let (received_tx, mut received_rx) = mpsc::unbounded_channel();
+        let app = Router::new().fallback(move || {
+            received_tx.send(()).unwrap();
+            std::future::pending::<StatusCode>()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let verifier = JwtVerifier::new(url, "iss", "aud");
+
+        // The handler never replies, so its signal drops the lookup mid-fetch.
+        tokio::select! {
+            received = received_rx.recv() => received.expect("JWKS server stopped"),
+            _ = verifier.key_for("first") => panic!("JWKS fetch finished before cancellation"),
+        }
+        tokio::select! {
+            _ = received_rx.recv() => panic!("second lookup triggered another JWKS fetch"),
+            key = verifier.key_for("second") => assert!(key.is_none()),
+        }
+        server.abort();
     }
 }
