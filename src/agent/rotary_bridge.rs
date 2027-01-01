@@ -69,7 +69,7 @@ impl Drop for PromptGuard<'_> {
 /// event, a `ToolStart` stream event, plugin then policy pre-checks,
 /// execution, the post hooks, the `AfterToolCall` lifecycle event, plugin
 /// notification, and a `ToolEnd` stream event. That sequence lives once, in
-/// `execute_tool_with_hooks`; this type carries the collaborators it needs.
+/// `execute_call_with_hooks`; this type carries the collaborators it needs.
 #[derive(Clone, Default)]
 pub struct ToolHookContext {
     hooks: Vec<Arc<dyn ToolHook>>,
@@ -150,7 +150,7 @@ impl ToolHookContext {
 
 /// Run one tool call with every hook and event both engines owe it.
 ///
-/// This is the single place the ordering exists. `tool` is `None` when the
+/// `execute_call_with_hooks` owns the ordering. `tool` is `None` when the
 /// model named a tool that is not registered; the pre-checks still run, so a
 /// policy that blocks an unknown name is honoured before that is reported.
 pub async fn execute_tool_with_hooks(
@@ -158,6 +158,28 @@ pub async fn execute_tool_with_hooks(
     name: &str,
     arguments: &str,
     tool: Option<&Arc<dyn UnthinkclawTool>>,
+) -> UnthinkclawToolResult {
+    execute_call_with_hooks(ctx, name, arguments, async {
+        match tool {
+            Some(tool) => match tool.execute(arguments).await {
+                Ok(result) => result,
+                Err(e) => UnthinkclawToolResult::error(crate::redaction::redact_text(&format!(
+                    "Tool error: {e}"
+                ))),
+            },
+            None => UnthinkclawToolResult::error(format!("Unknown tool: {name}")),
+        }
+    })
+    .await
+}
+
+/// Registered tools and MCP's provider-backed `ask` share the same lifecycle.
+/// Only poll the call after the permission checks allow it.
+pub(crate) async fn execute_call_with_hooks(
+    ctx: &ToolHookContext,
+    name: &str,
+    arguments: &str,
+    call: impl std::future::Future<Output = UnthinkclawToolResult>,
 ) -> UnthinkclawToolResult {
     ctx.emit_lifecycle(LifecycleEvent::BeforeToolCall(
         name.to_string(),
@@ -178,15 +200,7 @@ pub async fn execute_tool_with_hooks(
             tracing::info!("blocked '{}': {}", name, reason);
             UnthinkclawToolResult::error(reason)
         }
-        HookDecision::Allow => match tool {
-            Some(tool) => match tool.execute(arguments).await {
-                Ok(result) => result,
-                Err(e) => UnthinkclawToolResult::error(crate::redaction::redact_text(&format!(
-                    "Tool error: {e}"
-                ))),
-            },
-            None => UnthinkclawToolResult::error(format!("Unknown tool: {name}")),
-        },
+        HookDecision::Allow => call.await,
     };
 
     ctx.notify_post_tool(name, arguments, &result).await;

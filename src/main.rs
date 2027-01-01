@@ -1242,7 +1242,9 @@ async fn main() -> anyhow::Result<()> {
         } => {
             // Fail before opening the database if the bind would be refused.
             if let Some(port) = port {
-                apollo::mcp_server::mcp_http_token(std::net::SocketAddr::new(host, port))?;
+                let addr = std::net::SocketAddr::new(host, port);
+                tokio::task::spawn_blocking(move || apollo::mcp_server::mcp_http_token(addr))
+                    .await??;
             }
             let cfg = load_config(&config);
             let model = model.unwrap_or(cfg.model.clone());
@@ -2190,7 +2192,7 @@ async fn stop_background_server() -> anyhow::Result<()> {
         println!("No apollo server is running.");
         return Ok(());
     }
-    let token = apollo::agent_http::load_or_create_token()?;
+    let token = tokio::task::spawn_blocking(apollo::agent_http::load_or_create_token).await??;
     let url = format!("http://{}/shutdown", apollo::agent_http::http_listen_addr());
     let resp = apollo::http::standard()
         .post(url)

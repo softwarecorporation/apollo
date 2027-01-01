@@ -290,6 +290,34 @@ async fn rx4_engine_runs_a_tool_and_returns_the_reply() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn linked_skill_uses_the_target_directory_in_the_prompt() {
+    let h = harness().await;
+    let original = tempfile::tempdir().unwrap();
+    let target = original.path().canonicalize().unwrap();
+    let alias = h._dir.path().join("SKILL.md");
+    std::fs::write(target.join("SKILL.md"), "location=${HERMES_SKILL_DIR}").unwrap();
+    std::os::unix::fs::symlink(target.join("SKILL.md"), &alias).unwrap();
+    let runner = h
+        .runner
+        .with_skills(vec![apollo::skills::Skill {
+            name: "linked-example".into(),
+            description: String::new(),
+            location: alias,
+        }])
+        .await;
+    runner
+        .handle_message(
+            &message("linked-skill", "use linked-example"),
+            &NullChannel::new("test"),
+        )
+        .await
+        .unwrap();
+    let system = h.provider.seen_system.lock().unwrap().join("\n");
+    assert!(system.contains(&format!("location={}", target.display())));
+}
+
 /// A denied tool must not execute under rx4. This is the assertion that was
 /// missing when the rx4 path ran without permission hooks: the turn still
 /// completes, but the tool body never runs.
